@@ -36,6 +36,7 @@ from .agent import (
     TaskDict,
 )
 from .tool import Tool, ToolBatch, ToolResult
+from .builtin_tool import BuiltinTool
 from .skill import Skill, SkillBatch
 from .actions import Input, Inputs, Action, Actions
 from .integration import (
@@ -239,6 +240,7 @@ __all__ = [
     "Tool",
     "ToolResult",
     "ToolBatch",
+    "BuiltinTool",
     "Skill",
     "SkillBatch",
     "File",
