@@ -1128,8 +1128,6 @@ class Agent(
         if isinstance(self.context_overflow_strategy, ContextOverflowStrategy):
             self.context_overflow_strategy = self.context_overflow_strategy.value
 
-        self.builtin_tools = _normalize_builtin_tools(self.builtin_tools)
-
         # Inspector targets are plain strings (e.g. "input" | "steps" | "output"
         # or a sub-agent name); normalize the known stage values to lowercase.
         if self.inspector_targets:
@@ -1263,7 +1261,7 @@ class Agent(
             self.agents = [self._agent_reference_id(agent) for agent in self._original_agents]
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Keep ``self.budget`` a (never-None) ``Budget`` instance, and note role assignments.
+        """Keep ``self.budget`` a (never-None) ``Budget`` instance, normalize ``builtin_tools``, and note role assignments.
 
         Assigning ``agent.budget`` a dict / ``Budget`` / ``None`` is coerced into
         a ``Budget`` so attribute access (``agent.budget.max_cost = ...``) always
@@ -1278,6 +1276,11 @@ class Agent(
         recorded — ``_explicit_roles`` does not exist yet at that point — but
         such an object also has no recorded server fields, so suppression is off
         for it anyway. Hydration resets the set (see ``_record_server_fields``).
+
+        ``builtin_tools`` is normalized here rather than in ``__post_init__`` so
+        that ``agent.builtin_tools = "file"`` and ``agent.save(builtin_tools="file")``
+        get the same list coercion the constructor gives — otherwise a bare string
+        reaches the wire as ``"builtinTools": "file"`` instead of ``["file"]``.
         """
         if name == "budget":
             coerced = self._coerce_budget(value, strict=True)
@@ -1285,6 +1288,8 @@ class Agent(
             if self._normalize_budget(value):
                 # Plain attribute (not a field); also set during __init__.
                 object.__setattr__(self, "_budget_ever_configured", True)
+        elif name == "builtin_tools":
+            value = _normalize_builtin_tools(value)
         elif name == "tasks":
             # Assignment has to coerce too. Left to ``__post_init__``, a dict
             # assigned afterwards stayed a dict -- and ``dataclass_json`` passes
@@ -3524,6 +3529,20 @@ class Agent(
 _dataclass_json_agent_from_dict = Agent.from_dict.__func__
 
 
+def _wrap_scalar_builtin_tools(kvs: Any) -> Any:
+    """Wrap a scalar ``builtinTools`` before dataclasses-json decodes it.
+
+    The ``List[str]`` decoder runs ahead of ``__init__``, so it would turn a
+    ``"file"`` into ``["f", "i", "l", "e"]`` and ``__setattr__``'s coercion would
+    never see the string. Mirrors the constructor's scalar guard for the decode
+    path. Returns a copy; the caller's dict is untouched.
+    """
+    if isinstance(kvs, dict) and isinstance(kvs.get("builtinTools"), (str, bytes)):
+        kvs = dict(kvs)
+        kvs["builtinTools"] = [kvs["builtinTools"]]
+    return kvs
+
+
 def _decode_graph(value: Any) -> Optional[Graph]:
     """Decode a backend graph leniently: the backend is authoritative for what it stored."""
     return Graph.from_dict(value, strict=False) if value else None
@@ -3546,6 +3565,7 @@ def _agent_from_dict(cls, kvs: Any, *, infer_missing: bool = False) -> "Agent":
     if isinstance(kvs, dict) and not kvs.get("graph") and ("strategy" in kvs or "graphVersion" in kvs):
         # A non-graph agent may still report a strategy or graphVersion; neither applies without a graph.
         kvs = {key: value for key, value in kvs.items() if key not in ("strategy", "graphVersion")}
+    kvs = _wrap_scalar_builtin_tools(kvs)
     return _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
 
 
