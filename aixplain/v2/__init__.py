@@ -36,7 +36,6 @@ from .agent import (
     TaskDict,
 )
 from .tool import Tool, ToolBatch, ToolResult
-from .builtin_tool import BuiltinTool
 from .skill import Skill, SkillBatch
 from .actions import Input, Inputs, Action, Actions
 from .integration import (
@@ -186,6 +185,7 @@ from .enums import (
     MessageRole,
     Reaction,
     AttachmentType,
+    BuiltinToolkit,
     # Plain-data (Literal) forms of the input enums -- see docs/v2-plain-data.md
     AssetStatusValue,
     AttachmentTypeValue,
@@ -240,7 +240,6 @@ __all__ = [
     "Tool",
     "ToolResult",
     "ToolBatch",
-    "BuiltinTool",
     "Skill",
     "SkillBatch",
     "File",
@@ -376,6 +375,7 @@ __all__ = [
     "MessageRole",
     "Reaction",
     "AttachmentType",
+    "BuiltinToolkit",
     # Plain-data (Literal) forms of the input enums
     "AssetStatusValue",
     "AttachmentTypeValue",
