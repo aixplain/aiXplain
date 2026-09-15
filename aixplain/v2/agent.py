@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Tuple, Union, Text
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Set, Tuple, Union, Text
 from typing_extensions import Unpack, NotRequired, TypedDict, Literal
 from dataclasses_json import dataclass_json, config
 
@@ -565,6 +565,23 @@ class Artifact:
         return artifacts
 
 
+_FLAT_STEP_NAME_KEYS = ("tool", "toolName", "name", "action")
+
+
+def _step_unit_names(steps: Any) -> Set[str]:
+    """Collect the name of the unit each run step executed (``step["unit"]["name"]``)."""
+    names: Set[str] = set()
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        unit = step.get("unit")
+        if isinstance(unit, dict) and isinstance(unit.get("name"), str):
+            names.add(unit["name"])
+            continue
+        names.update(step[key] for key in _FLAT_STEP_NAME_KEYS if isinstance(step.get(key), str))
+    return names
+
+
 @dataclass_json
 @dataclass
 class AgentError:
@@ -676,7 +693,7 @@ class AgentResponseData:
     )
 
     def __post_init__(self) -> None:
-        """Normalize ``artifacts`` and assemble ``governance`` from flat wire fields."""
+        """Normalize ``artifacts`` / ``warnings`` and assemble ``governance`` from flat wire fields."""
         # Also runs for direct construction, which never touches the field
         # decoder: ``AgentResponseData(artifacts=[{...}])`` must type its raw
         # dicts the way v1 does, and an explicit ``artifacts=None`` must land on
