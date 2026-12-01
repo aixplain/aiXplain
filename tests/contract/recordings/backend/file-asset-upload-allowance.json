@@ -1,0 +1,26 @@
+{
+  "contract": "File asset upload allowance response.",
+  "endpoint": {
+    "method": "GET",
+    "host": "backend",
+    "path": "/sdk/file-asset/upload-allowance"
+  },
+  "request": {},
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "allowed": true
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend src/file-asset/controllers/file-asset.sdk.controller.ts:146-182"
+    ]
+  }
+}

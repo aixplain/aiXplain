@@ -1,0 +1,35 @@
+{
+  "contract": "File asset add file response.",
+  "endpoint": {
+    "method": "POST",
+    "host": "backend",
+    "path": "/sdk/file-asset/{id}/file"
+  },
+  "request": {},
+  "response": {
+    "status": 201,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "id": "chart",
+      "name": "chart.txt",
+      "description": "",
+      "fileType": "file",
+      "ext": "txt",
+      "size": 9,
+      "status": "onboarded",
+      "createdAt": "2026-09-01T10:00:00.000Z",
+      "timeToLive": null
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend src/file-asset/controllers/file-asset.sdk.controller.ts:517-537",
+      "platform-backend src/file-asset/dto/file-asset.dto.ts:7-19"
+    ]
+  }
+}
