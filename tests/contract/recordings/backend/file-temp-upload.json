@@ -1,0 +1,27 @@
+{
+  "contract": "File temp upload response.",
+  "endpoint": {
+    "method": "POST",
+    "host": "backend",
+    "path": "/sdk/file/upload/temp-url"
+  },
+  "request": {},
+  "response": {
+    "status": 201,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "uploadUrl": "https://file-contract.s3.amazonaws.com/temp/report",
+      "downloadUrl": "s3://file-contract/temp/report"
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend src/file/controllers/file.sdk.controller.ts (temp-url)"
+    ]
+  }
+}

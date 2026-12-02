@@ -21,6 +21,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from uuid import uuid4
+
 import pytest
 import requests
 
@@ -73,6 +75,56 @@ class TestFileResource:
         resource_tracker.mark_cleaned(file)
         with pytest.raises(APIError):
             client.File.get(deleted_id)
+
+    def test_save_updates_metadata_and_replaces_content_under_the_same_id(self, client, tmp_path, resource_tracker):
+        source = tmp_path / f"file-update-{uuid4().hex}.txt"
+        source.write_text("original content", encoding="utf-8")
+        replacement = tmp_path / "replacement.txt"
+        replacement.write_text("replacement content", encoding="utf-8")
+        file = client.File(source).save()
+        resource_tracker.append(file)
+        original_id, original_name, original_path = file.id, file.name, file.path
+        initial_download = tmp_path / "original-download.txt"
+        file.download(initial_download)
+        assert initial_download.read_bytes() == source.read_bytes()
+
+        file.description = "Updated description"
+        file.tags = ["eval"]
+        file.save()
+        assert file.id == original_id
+
+        file.source = replacement
+        file.save()
+        assert (file.id, file.name, file.path) == (original_id, original_name, original_path)
+
+        fetched = client.File.get(original_id)
+        assert fetched.description == "Updated description"
+        assert fetched.tags == ["eval"]
+        assert fetched.name == original_name
+        assert fetched.path == original_path
+        destination = tmp_path / "downloaded.txt"
+        fetched.download(destination)
+        assert destination.read_text(encoding="utf-8") == "replacement content"
+
+    def test_add_and_delete_children_in_a_nested_folder(self, client, tmp_path, resource_tracker):
+        directory = tmp_path / f"file-tree-{uuid4().hex}"
+        directory.mkdir()
+        root = client.File(directory).save()
+        resource_tracker.append(root)
+        source = tmp_path / "chart.txt"
+        source.write_text("chart data", encoding="utf-8")
+
+        plots = root.add_folder("plots")
+        plots.add_folder("archive")
+        chart = plots.add_file(source)
+
+        (fetched_plots,) = client.File.get(root.id).children
+        assert fetched_plots.id == plots.id
+        assert {child.name for child in fetched_plots.children} == {"archive", "chart.txt"}
+        next(child for child in fetched_plots.children if child.id == chart.id).delete()
+
+        (fetched_plots,) = client.File.get(root.id).children
+        assert [child.name for child in fetched_plots.children] == ["archive"]
 
     def test_upload_put_uses_the_client_timeout(self, client, tmp_path, resource_tracker, monkeypatch):
         """The presigned PUT of the file body is sent with the client's configured timeout."""

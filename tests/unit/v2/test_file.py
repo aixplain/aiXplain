@@ -100,7 +100,7 @@ def test_is_temp_is_not_a_constructor_parameter(tmp_path, aix):
 
 
 def test_save_local_file_promotes_upload_to_asset(tmp_path, aix):
-    """Upload first, then create a permanent root File asset."""
+    """Upload and create a permanent root File asset only once."""
     local_file = tmp_path / "data.csv"
     local_file.write_text("a,b\n1,2\n")
     aix.client.get = Mock(return_value={"allowed": True})
@@ -109,14 +109,17 @@ def test_save_local_file_promotes_upload_to_asset(tmp_path, aix):
             {"uploadUrl": "https://bucket.s3.amazonaws.com/upload", "downloadUrl": "s3://bucket/temp/data.csv"},
             _asset("file-1", "data.csv"),
         ]
+        * 2
     )
     upload_response = Mock(ok=True)
 
     with patch("aixplain.v2.file.requests.put", return_value=upload_response) as upload:
         document = aix.File(local_file).save()
+        document.save()
 
     assert document.id == "file-1"
     assert document.is_temp is False
+    assert aix.client.post.call_count == 2
     assert upload.call_args.kwargs["timeout"] == aix.client.timeout
     assert aix.client.post.call_args_list[0] == call(
         "sdk/file/upload/temp-url",
@@ -380,22 +383,20 @@ def test_delete_calls_the_backend_and_marks_deleted(aix):
     assert result.deleted_id == "file-1"
 
 
-def test_delete_rejects_a_child_file_node(aix):
-    """A child from folder.children has no standalone delete endpoint; delete the folder instead."""
+@pytest.mark.parametrize("file_type", ["file", "folder"])
+def test_delete_addresses_a_child_node_with_its_root_id(aix, file_type):
     aix.client.get = Mock(
         side_effect=[
             _asset("root", "reference", "folder", children=[]),
-            [_asset("doc", "handbook.pdf", parentId="root")],
+            [_asset("child", "child", file_type, parentId="root")],
         ]
     )
-    folder = aix.File.get("root")
-    child = folder.children[0]
+    child = aix.File.get("root").children[0]
+    aix.client.request_raw = Mock()
 
-    # delete() runs through the ``with_hooks`` operation wrapper, which wraps
-    # a non-ResourceError into a ResourceError — the message still carries the
-    # original explanation.
-    with pytest.raises(ResourceError, match="child under folder"):
-        child.delete()
+    assert child.delete().deleted_id == "child"
+    aix.client.request_raw.assert_called_once_with("delete", "sdk/file-asset/root/node/child")
+    assert child.is_deleted
 
 
 def test_get_signed_url_addresses_a_root_file_by_its_own_id_twice(aix):

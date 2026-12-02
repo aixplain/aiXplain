@@ -23,9 +23,10 @@ import os
 import tempfile
 import warnings
 import zipfile
+from contextlib import contextmanager
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from typing_extensions import NotRequired
 from urllib.parse import quote, unquote, urlparse
 
@@ -123,6 +124,8 @@ class File(
     # child). ``None`` for a standalone root file/folder, where the node's own
     # id already is the root. Never sent to or read from the wire.
     _root_id: Optional[str] = field(default=None, repr=False, metadata=config(exclude=lambda _: True))
+
+    _saved_source: Optional[str] = field(default=None, repr=False, metadata=config(exclude=lambda _: True))
 
     def __init__(
         self,
@@ -231,6 +234,10 @@ class File(
         obj = cls(**data)
         obj.context = cls.context
         obj.is_temp = False
+        for child in obj.children:
+            child._root_id = obj.id
+            child.parent_id = obj.id
+            child._update_saved_state()
         obj._update_saved_state()
         return obj
 
@@ -255,17 +262,15 @@ class File(
                 f"Remaining size: {allowance.get('remainingSize')}, remaining files: {allowance.get('remainingFiles')}."
             )
 
-    def _upload_local_file(self, local_path: str) -> str:
-        self._check_upload_allowance(local_path)
+    def _upload_local_file(self, local_path: str, *, replacing: bool = False) -> str:
+        # The allowance endpoint assumes the upload adds a file. Replacement
+        # keeps the existing entry and is subject to the backend's per-file cap.
+        if not replacing:
+            self._check_upload_allowance(local_path)
         content_type = mimetypes.guess_type(local_path)[0] or "application/octet-stream"
-        # ``sdk/file/upload/temp-url`` is the only presigned-upload endpoint the
-        # file-asset flow uses: the object it returns becomes permanent once
-        # ``POST sdk/file-asset`` claims it below, regardless of ``is_temp``.
-        # ``is_temp`` itself is local state only ("has this File been saved
-        # yet") — the backend's create/paginate responses take no such field
-        # (unlike ``sdk/file/upload-url``, a *different*, legacy endpoint that
-        # both lacks a ``downloadUrl`` and creates its own File record as a
-        # side effect, so it cannot be swapped in here).
+        # File asset writes use the temporary object to create a file or
+        # replace its contents. The legacy upload-url endpoint instead creates
+        # a separate file record and does not return a download URL.
         response = self.context.client.post(
             "sdk/file/upload/temp-url",
             json={"contentType": content_type, "originalName": Path(local_path).name},
@@ -308,13 +313,14 @@ class File(
         )
         self._apply_data(data)
 
-    def _create_child_folder(self, root_id: str, path: Path, parent_id: Optional[str]) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"name": path.name, "description": ""}
+    def _create_child_folder(self, root_id: str, folder: Union[str, Path], parent_id: Optional[str]) -> Dict[str, Any]:
+        name = folder.name if isinstance(folder, Path) else folder
+        body: Dict[str, Any] = {"name": name, "description": ""}
         if parent_id:
             body["parentId"] = parent_id
         data = self.context.client.post(f"{self.RESOURCE_PATH}/{quote(root_id, safe='')}/folder", json=body)
         if not data.get("id"):
-            raise ResourceError(f"Backend did not return an ID for folder {path}")
+            raise ResourceError(f"Backend did not return an ID for folder {name}")
         return data
 
     def _rollback_directory_upload(self, root: Path, root_id: str) -> str:
@@ -373,18 +379,7 @@ class File(
                     raw_children[directory] = []
                 for file_name in file_names:
                     local_file = current_path / file_name
-                    reference = self._upload_local_file(str(local_file))
-                    body: Dict[str, Any] = {
-                        "name": file_name,
-                        "url": reference,
-                        "description": "",
-                        "tags": [],
-                    }
-                    if parent_id:
-                        body["parentId"] = parent_id
-                    file_data = self.context.client.post(
-                        f"{self.RESOURCE_PATH}/{quote(root_id, safe='')}/file", json=body
-                    )
+                    file_data = self._create_child_file(root_id, str(local_file), file_name, parent_id)
                     raw_records[local_file] = file_data
                     raw_children[current_path].append(local_file)
         except Exception as exc:
@@ -401,37 +396,72 @@ class File(
         def _hydrate(path: Path) -> "File":
             node = self._from_data(raw_records[path])
             node._root_id = root_id
+            node.parent_id = parents[path.parent] or root_id
             node.children = [_hydrate(child) for child in raw_children.get(path, [])]
+            node._update_saved_state()
             return node
 
         self._apply_data(root_data)
         self.children = [_hydrate(path) for path in raw_children[root]]
 
-    def save(self, *, include: Optional[List[str]] = None, **_: Any) -> "File":
-        """Upload the source and persist it as a backend File asset.
+    def _create_child_file(self, root_id: str, local_path: str, name: str, parent_id: Optional[str]) -> Dict[str, Any]:
+        body = {"name": name, "url": self._upload_local_file(local_path), "description": "", "tags": []}
+        if parent_id:
+            body["parentId"] = parent_id
+        return self.context.client.post(f"{self.RESOURCE_PATH}/{quote(root_id, safe='')}/file", json=body)
+
+    def _child_parent(self) -> Tuple[str, Optional[str]]:
+        self._ensure_valid_state()
+        if not self.is_dir:
+            raise ValidationError("Only folders can contain files or subfolders")
+        return (self._root_id, self.id) if self._root_id else (self.id, None)
+
+    def _attach_child(self, data: Dict[str, Any], root_id: str) -> "File":
+        if not data.get("id"):
+            raise ResourceError("Backend did not return an ID for the new child")
+        child = self._from_data(data)
+        child._root_id = root_id
+        child.parent_id = self.id
+        child._update_saved_state()
+        self.children.append(child)
+        return child
+
+    def add_file(self, source: Union[str, os.PathLike[str]]) -> "File":
+        """Upload a file into this saved folder, which can be nested at any depth.
 
         Args:
-            include: When ``source`` is a directory, relative paths or
-                ``fnmatch`` patterns of hidden files/folders to upload anyway
-                (e.g. ``[".well-known/*"]``). By default hidden files and folders
-                (``.env``, ``.git/``), cache folders and symlinks leaving the
-                directory are skipped.
+            source: A local file path or an HTTP(S) URL.
 
-        Raises:
-            ResourceError: If the file has been deleted.
-            FileUploadError: If an http(s) ``source`` is larger than
-                :attr:`MAX_URL_SOURCE_BYTES` or exceeds the team's quota.
+        Returns:
+            The saved child File, also appended to this folder's children.
         """
-        # File.save() never reaches BaseResource.save(), so it needs its own
-        # deleted-state guard (BUG-1093).
-        if self.id or self.is_deleted:
-            self._ensure_saveable()
+        root_id, parent_id = self._child_parent()
+        child = type(self)(source=source)
+        if child.is_dir:
+            raise ValidationError("add_file() requires a file source")
+        with self._local_source(child.source) as local_path:
+            data = self._create_child_file(root_id, local_path, child.name, parent_id)
+        return self._attach_child(data, root_id)
 
-        if self.context is None:
-            self.context = type(self).context
-        if not self.source:
-            raise ValidationError("A local path or URL source is required to save a new File")
-        parsed = urlparse(self.source)
+    def add_folder(self, name: str) -> "File":
+        """Create an empty subfolder directly inside this saved folder.
+
+        Args:
+            name: The new subfolder's name.
+
+        Returns:
+            The saved subfolder, also appended to this folder's children.
+        """
+        root_id, parent_id = self._child_parent()
+        if not name.strip():
+            raise ValidationError("Folder name cannot be empty")
+        return self._attach_child(self._create_child_folder(root_id, name, parent_id), root_id)
+
+    @contextmanager
+    def _local_source(self, source: str, *, replacing: bool = False) -> Iterator[str]:
+        parsed = urlparse(source)
+        if parsed.scheme and parsed.scheme not in {"http", "https"}:
+            raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
         temporary_path: Optional[str] = None
         try:
             if parsed.scheme in {"http", "https"}:
@@ -441,24 +471,25 @@ class File(
                 # in ``code_utils`` and is gated the same way (BUG-939).
                 # ``safe_get`` re-validates every redirect target: a public host
                 # that 302s to ``http://169.254.169.254/`` would otherwise defeat
-                # a one-shot check on ``self.source``.
+                # a one-shot check on ``source``.
                 # The default fetch timeout (not the API client's 300s) bounds an
                 # untrusted peer, and the body is capped while streaming so a
                 # huge URL cannot fill the disk before the quota check (BUG-1452).
                 cap = self.MAX_URL_SOURCE_BYTES
-                with safe_get(self.source, stream=True) as response:
+                with safe_get(source, stream=True) as response:
                     response.raise_for_status()
                     declared = _declared_length(response)
                     if declared is not None:
                         if declared > cap:
                             raise FileUploadError(
-                                f"Refusing to download {self.source!r}: it declares {declared} bytes, "
+                                f"Refusing to download {source!r}: it declares {declared} bytes, "
                                 f"more than the {cap}-byte limit (File.MAX_URL_SOURCE_BYTES)."
                             )
                         # Fail before downloading anything when the quota cannot
                         # fit it; re-checked after the download, since the
                         # header can lie.
-                        self._check_upload_allowance_size(declared, Path(parsed.path).name or self.source)
+                        if not replacing:
+                            self._check_upload_allowance_size(declared, Path(parsed.path).name or source)
                     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
                         temporary_path = handle.name
                         written = 0
@@ -467,19 +498,102 @@ class File(
                                 continue
                             if written + len(chunk) > cap:
                                 raise FileUploadError(
-                                    f"Refusing to download {self.source!r}: the body exceeds the {cap}-byte "
+                                    f"Refusing to download {source!r}: the body exceeds the {cap}-byte "
                                     f"limit (File.MAX_URL_SOURCE_BYTES)."
                                 )
                             handle.write(chunk)
                             written += len(chunk)
-                self._save_file(temporary_path)
-            elif Path(self.source).is_dir():
-                self._save_directory(Path(self.source), include=include)
+                yield temporary_path
             else:
-                self._save_file(self.source)
+                local_path = Path(source).expanduser()
+                if not local_path.exists():
+                    raise ValidationError(f"File source does not exist: {source}")
+                yield str(local_path)
         finally:
             if temporary_path:
                 Path(temporary_path).unlink(missing_ok=True)
+
+    def _update_metadata(self) -> None:
+        state = self._get_serializable_state()
+        # An ID-only handle has no server snapshot. Avoid sending SDK defaults
+        # for asset settings that the caller has never loaded.
+        saved = self._saved_state or {"tags": [], "privacy": Privacy.PRIVATE, "whitelist": []}
+        metadata = {
+            key: state[key]
+            for key in ("name", "description", "tags", "privacy", "whitelist")
+            if state[key] != saved.get(key)
+        }
+        if metadata:
+            if "name" in metadata and not (self.name or "").strip():
+                raise ValidationError("File name cannot be empty")
+            if "description" in metadata and self.description is None:
+                metadata["description"] = ""
+            data = self.context.client.request("PUT", f"{self.RESOURCE_PATH}/{self.encoded_id}", json=metadata)
+            children, parent_id = self.children, self.parent_id
+            self._apply_data(data)
+            self.children, self.parent_id = children, parent_id
+            self._update_saved_state()
+
+    def _replace_content(self, source: str) -> None:
+        if self.is_dir:
+            raise ValidationError("Content replacement requires a saved file")
+        with self._local_source(source, replacing=True) as local_path:
+            if not Path(local_path).is_file():
+                raise ValidationError("Content replacement requires a file source")
+            reference = self._upload_local_file(local_path, replacing=True)
+            root_id = quote(self._root_id, safe="") if self._root_id else self.encoded_id
+            data = self.context.client.request(
+                "PUT", f"{self.RESOURCE_PATH}/{root_id}/file/{self.encoded_id}", json={"url": reference}
+            )
+        # Unlike asset details, the child DTO omits the path and asset metadata.
+        self.size = data.get("size", self.size)
+        self.status = data.get("status", self.status)
+        self.updated_at = data.get("updatedAt", self.updated_at)
+
+    def _is_state_changed(self) -> bool:
+        return (self.source is not None and os.fspath(self.source) != self._saved_source) or super()._is_state_changed()
+
+    def save(self, *, include: Optional[List[str]] = None, **_: Any) -> "File":
+        """Create a File asset or persist changes to an existing one.
+
+        Edit a saved asset's metadata and call save() to update it in place.
+        Assign a different local path or HTTP(S) URL to source to replace a
+        saved file's content while keeping its ID and name. Use add_file() and
+        add_folder() to add contents to a saved folder.
+
+        Args:
+            include: Paths or glob patterns of hidden entries to include when
+                creating a folder from a local directory. By default, the
+                upload skips hidden files and folders, cache folders, and
+                symlinks that leave the directory.
+
+        Returns:
+            The saved File.
+
+        Raises:
+            ResourceError: If the File has been deleted.
+            ValidationError: If the source is missing or unsuitable.
+            FileUploadError: If an upload exceeds its size or quota limits.
+        """
+        if self.id or self.is_deleted:
+            self._ensure_saveable()
+        if self.context is None:
+            self.context = type(self).context
+
+        source = os.fspath(self.source) if self.source is not None else None
+        if self.id:
+            self._update_metadata()
+            if source and source != self._saved_source:
+                self._replace_content(source)
+        else:
+            if not source:
+                raise ValidationError("A local path or URL source is required to save a new File")
+            with self._local_source(source) as local_path:
+                if Path(local_path).is_dir():
+                    self._save_directory(Path(local_path), include=include)
+                else:
+                    self._save_file(local_path)
+        self._saved_source = source
         self.is_temp = False
         self._update_saved_state()
         return self
@@ -519,19 +633,10 @@ class File(
         return context.client.get(f"{File.RESOURCE_PATH}/{encoded_root}/file/{encoded_id}/url", **kwargs)
 
     def build_delete_url(self, **kwargs: Any) -> str:
-        """Refuse to delete a non-root child node; there is no documented endpoint for one.
-
-        Only the root asset (a standalone File, or a folder as a whole) has a
-        confirmed delete endpoint (``DELETE {RESOURCE_PATH}/{id}``). A node
-        from ``folder.children`` carries a ``_root_id`` different from its own
-        ``id`` — deleting the *folder* removes it along with the rest of the
-        tree; there is no separate per-child delete to fall back on here.
-        """
+        """Address a child within its containing asset, or delete the root asset itself."""
         if self._root_id and self._root_id != self.id:
-            raise ValidationError(
-                f"File '{self.name}' (id={self.id}) is a child under folder {self._root_id}; "
-                "delete the parent folder instead of an individual child node."
-            )
+            resource_path = kwargs.get("resource_path") or self.RESOURCE_PATH
+            return f"{resource_path}/{quote(self._root_id, safe='')}/node/{self.encoded_id}"
         return super().build_delete_url(**kwargs)
 
     @classmethod

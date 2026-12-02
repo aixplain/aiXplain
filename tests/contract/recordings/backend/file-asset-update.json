@@ -1,0 +1,49 @@
+{
+  "contract": "File asset update response.",
+  "endpoint": {
+    "method": "PUT",
+    "host": "backend",
+    "path": "/sdk/file-asset/{id}"
+  },
+  "request": {},
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "id": "file-contract-1",
+      "name": "results.pdf",
+      "assetInfo": null,
+      "description": "Results",
+      "team": 199,
+      "user": 42,
+      "tags": [
+        "eval"
+      ],
+      "assetType": "File",
+      "fileType": "file",
+      "ext": "pdf",
+      "size": 52011,
+      "privacy": "Public",
+      "isSystemAsset": false,
+      "whitelist": [
+        "42"
+      ],
+      "status": "onboarded",
+      "createdAt": "2026-09-01T10:00:00.000Z",
+      "updatedAt": "2026-09-01T10:00:00.000Z",
+      "timeToLive": null,
+      "children": []
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend src/file-asset/controllers/file-asset.sdk.controller.ts:453-470",
+      "platform-backend src/file-asset/dto/file-asset.dto.ts:78-99"
+    ]
+  }
+}
