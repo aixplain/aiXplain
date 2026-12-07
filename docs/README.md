@@ -113,9 +113,38 @@ is dropped at run time with an `AgentWarning` on the run result (`result.warning
 rather than rejected here. `bash` is accepted by the API but is currently
 disabled in every environment.
 
-There is no `include` and there are no per-toolkit settings. Python sees the
-workspace exactly when both `file` and `python` are enabled; the worker infers
-that rather than exposing a knob.
+There is no `include`. Python sees the workspace exactly when both `file` and
+`python` are enabled; the worker infers that rather than exposing a knob.
+
+#### Give shell commands more time
+
+A shell command stops after 60 seconds by default. To change the limit, put a
+`BashToolkit` in the list in place of `"bash"`. `timeout` is in seconds and
+`max_output_bytes` limits the output of one command:
+
+```python
+from aixplain.v2 import Aixplain, BashToolkit
+
+aix = Aixplain()
+
+agent = aix.Agent(
+    name="Build agent",
+    instructions="Build the project and run its test suite.",
+    builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=1_000_000)],
+)
+agent.save()
+
+result = agent.run("Run the full test suite and report the failures.")
+for warning in result.warnings:
+    print(warning.message)
+# Built-in toolkit 'bash' timeout value 900 exceeds AIXPLAIN_BASH_TIMEOUT_CAP_SECONDS (600s),
+# the longest one call may run on this worker. Each call now stops after 600s.
+```
+
+The dict `{"toolkit": "bash", "timeout": 900}` works too. The SDK checks only
+that each value is a whole number greater than 0. The worker has its own upper
+limits, and an operator can change them. A value above a limit is lowered to it,
+and `result.warnings` tells you, as the example shows. Only `bash` takes options.
 
 > Requires the built-in toolkit rollout on the backend. Until it ships, the
 > field is accepted by the SDK but has no effect on a run.
