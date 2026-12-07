@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -18,7 +18,7 @@ from dataclasses_json import dataclass_json, config
 from pydantic import BaseModel
 
 from ._expected_output import expected_output_to_wire
-from .enums import AssetStatus, AssetStatusValue, ResponseStatus
+from .enums import AssetStatus, AssetStatusValue, BuiltinToolkit, ResponseStatus
 from .model import Model
 from .file import File
 from .skill import Skill
@@ -869,8 +869,190 @@ class Task:
             ]
 
 
-def _normalize_builtin_tools(value: Any) -> Optional[List[str]]:
-    """Coerce ``builtin_tools`` into a plain list of strings. Shape only, values unchecked.
+#: The options a ``bash`` entry in ``builtin_tools`` may set, as (field name, wire name).
+#: The agent engine reads exactly these two (``_BASH_ENTRY_OPTIONS`` in its payload adapter).
+_BASH_OPTIONS: Tuple[Tuple[str, str], ...] = (("timeout", "timeout"), ("max_output_bytes", "maxOutputBytes"))
+_BASH_OPTION_UNITS = {"timeout": "seconds", "max_output_bytes": "bytes"}
+
+
+@dataclass(kw_only=True)
+class BashToolkit:
+    """The ``bash`` built-in toolkit with its shell options, for ``Agent.builtin_tools``.
+
+    Use it in place of the plain ``"bash"`` name when the agent's shell commands need
+    a longer time limit or more output than the worker's defaults::
+
+        agent = aix.Agent(
+            name="Build agent",
+            instructions="Build the project and run its tests.",
+            builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=1_000_000)],
+        )
+
+    Args:
+        timeout: How long one shell command may run, in seconds. ``None`` keeps the
+            worker default (60 seconds).
+        max_output_bytes: How much output one command may return, in bytes. ``None``
+            keeps the worker default.
+
+    The SDK checks only that each value is a whole number greater than 0. The worker
+    applies its own upper limits (operator settings that can change). A value above
+    a limit is lowered to it, and the run result says so in ``result.warnings``.
+
+    The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 1000000}``.
+    With no option set, the entry is sent as the plain name ``"bash"``.
+    """
+
+    timeout: Optional[int] = None
+    max_output_bytes: Optional[int] = None
+    toolkit: Literal["bash"] = field(default="bash", repr=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Validate on construction and on every later assignment."""
+        if name == "toolkit" and value != "bash":
+            raise ValidationError(
+                f"BashToolkit.toolkit is always 'bash', got {value!r}. "
+                "Use the plain toolkit name for any other toolkit."
+            )
+        if name in _BASH_OPTION_UNITS and value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(
+                    f"BashToolkit {name} must be a whole number of {_BASH_OPTION_UNITS[name]} greater than 0, "
+                    f"got {value!r}."
+                )
+        super().__setattr__(name, value)
+
+    def to_wire(self) -> Union[str, Dict[str, Any]]:
+        """Return the ``builtinTools`` entry: the plain name ``"bash"``, or an object with the options set."""
+        options = {wire: getattr(self, name) for name, wire in _BASH_OPTIONS if getattr(self, name) is not None}
+        return {"toolkit": "bash", **options} if options else "bash"
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "BashToolkit":
+        """Build a ``BashToolkit`` from a ``BashToolkitDict``; ``maxOutputBytes`` is accepted too.
+
+        Raises:
+            ValidationError: If the dict does not name ``bash``, sets an unknown option,
+                sets an option twice, or sets an invalid value.
+        """
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping) or _builtin_entry_name(value) != "bash":
+            raise ValidationError(f"BashToolkit.from_dict needs a dict with 'toolkit': 'bash', got {value!r}.")
+        wire_to_field = {wire: name for name, wire in _BASH_OPTIONS}
+        kwargs: Dict[str, Any] = {}
+        unknown: List[str] = []
+        for key, item in value.items():
+            if key == "toolkit":
+                continue
+            name = key if key in _BASH_OPTION_UNITS else wire_to_field.get(key)
+            if name is None:
+                unknown.append(str(key))
+            elif name in kwargs:
+                raise ValidationError(f"The bash entry sets {name!r} twice. Keep one of {name!r} and {key!r}.")
+            else:
+                kwargs[name] = item
+        if unknown:
+            raise ValidationError(
+                f"Unknown bash toolkit option(s): {', '.join(sorted(unknown))}. "
+                f"Accepted options: {', '.join(_BASH_OPTION_UNITS)}."
+            )
+        return cls(**kwargs)
+
+
+class _BashToolkitDictRequired(TypedDict):
+    toolkit: Literal["bash"]
+
+
+class BashToolkitDict(_BashToolkitDictRequired, total=False):
+    """The dict form of :class:`BashToolkit`, for example ``{"toolkit": "bash", "timeout": 900}``.
+
+    ``toolkit`` is required here, though :class:`BashToolkit` defaults it: in a
+    ``builtin_tools`` list the dict has to say which toolkit it configures. The wire
+    spelling ``maxOutputBytes`` is accepted at runtime too.
+    """
+
+    timeout: int
+    max_output_bytes: int
+
+
+#: One ``Agent.builtin_tools`` entry: a toolkit name, or the bash toolkit with its options.
+BuiltinToolEntry = Union[str, BuiltinToolkit, BashToolkit, BashToolkitDict]
+
+
+class _WireBuiltinEntry(dict):
+    """A fetched ``builtinTools`` object the SDK does not model, kept verbatim so a re-save sends it back unchanged."""
+
+
+def _builtin_entry_name(entry: Any) -> Optional[str]:
+    """The toolkit an entry names, stripped and lower-cased as the engine reads it; ``None`` if it names none."""
+    if isinstance(entry, BashToolkit):
+        return "bash"
+    raw = entry.get("toolkit") if isinstance(entry, Mapping) else entry
+    if isinstance(raw, Enum):
+        raw = raw.value
+    return raw.strip().lower() if isinstance(raw, str) else None
+
+
+def _coerce_builtin_entry(entry: Any) -> Any:
+    """Coerce one caller-written ``builtin_tools`` entry. Names pass unchecked; only dicts are validated.
+
+    A dict for ``bash`` becomes a :class:`BashToolkit`. A dict for any other toolkit
+    becomes its plain name, and raises if it sets options: the engine takes options for
+    ``bash`` only and would ignore them with a warning.
+    """
+    if isinstance(entry, Enum):
+        return entry.value
+    if not isinstance(entry, Mapping) or isinstance(entry, _WireBuiltinEntry):
+        return entry
+    name = _builtin_entry_name(entry)
+    if name is None:
+        raise ValidationError(
+            "A dict in builtin_tools needs a 'toolkit' key with the toolkit name, "
+            f"for example {{'toolkit': 'bash', 'timeout': 900}}. Got {dict(entry)!r}."
+        )
+    if name == "bash":
+        return BashToolkit.from_dict(entry)
+    options = sorted(str(key) for key in entry if key != "toolkit")
+    if options:
+        raise ValidationError(
+            f"Built-in toolkit {entry['toolkit']!r} takes no options, but the entry sets {', '.join(options)}. "
+            f"Only 'bash' takes options ({', '.join(_BASH_OPTION_UNITS)}). "
+            f"Use the plain name {entry['toolkit']!r} instead."
+        )
+    toolkit = entry["toolkit"]
+    return toolkit.value if isinstance(toolkit, Enum) else toolkit
+
+
+def _sets_options(entry: Any) -> bool:
+    """Whether an entry carries toolkit options (a ``BashToolkit`` with a value set, or a dict with more than ``toolkit``)."""
+    if isinstance(entry, BashToolkit):
+        return entry.to_wire() != "bash"
+    return isinstance(entry, Mapping) and any(key != "toolkit" for key in entry)
+
+
+def _check_bash_options_apply(entries: List[Any]) -> None:
+    """Raise when a caller-made ``bash`` entry with options follows another ``bash`` entry.
+
+    The engine applies only the first ``bash`` entry's options. So
+    ``["bash", BashToolkit(timeout=900)]``, the result of appending to a fetched
+    list, would run with the 60 second default and only a warning on the run.
+    A fetched entry (:class:`_WireBuiltinEntry`) is exempt: a read must not fail.
+    """
+    bash = [entry for entry in entries if _builtin_entry_name(entry) == "bash"]
+    for entry in bash[1:]:
+        if _sets_options(entry) and not isinstance(entry, _WireBuiltinEntry):
+            raise ValidationError(
+                f"builtin_tools lists 'bash' {len(bash)} times, and the worker applies only the first "
+                f"bash entry's options. The options of {entry!r} would be ignored. "
+                f"Keep one bash entry: replace {bash[0]!r} with {entry!r}."
+            )
+
+
+def _normalize_builtin_tools(value: Any) -> Optional[List[Any]]:
+    """Coerce caller input for ``builtin_tools`` into a list. Toolkit names are never checked.
+
+    Strings pass through unchanged, enum members become their value, and dicts become
+    :class:`BashToolkit` or a plain name (:func:`_coerce_builtin_entry`).
 
     Deliberately not a dataclasses-json ``decoder``: paired with this field's ``exclude``
     that marks it auto-deserialize-only (``resource.py``, ``_is_auto_deserialize_only``),
@@ -879,10 +1061,51 @@ def _normalize_builtin_tools(value: Any) -> Optional[List[str]]:
     """
     if value is None:
         return None
-    # A bare ``"file"`` would otherwise iterate into one toolkit per letter.
-    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+    # A bare ``"file"`` would otherwise iterate into one toolkit per letter, and a bare
+    # dict into its keys.
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
         value = [value]
-    return [toolkit.value if isinstance(toolkit, Enum) else toolkit for toolkit in value]
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    return entries
+
+
+def _encode_builtin_tools(value: Optional[List[Any]]) -> Optional[List[Any]]:
+    """Serialize ``builtin_tools`` to the wire list, coercing entries added in place (``append``) too."""
+    if value is None:
+        return None
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    wire: List[Any] = []
+    for entry in entries:
+        if isinstance(entry, BashToolkit):
+            wire.append(entry.to_wire())
+        elif isinstance(entry, _WireBuiltinEntry):
+            wire.append(deepcopy(dict(entry)))
+        else:
+            wire.append(entry)
+    return wire
+
+
+def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
+    """Decode one fetched ``builtinTools`` entry without raising.
+
+    An object becomes a :class:`BashToolkit` only when that encodes back to exactly the
+    same object, and only for the first ``bash`` entry: the engine ignores the options
+    of later ones. Anything else is kept verbatim (:class:`_WireBuiltinEntry`), so a
+    fetched agent saved without edits sends its list back unchanged.
+    """
+    if not isinstance(entry, Mapping):
+        return entry
+    toolkit = None
+    if not after_bash:
+        try:
+            toolkit = BashToolkit.from_dict(entry)
+        except ValidationError:
+            pass
+    if toolkit is not None and toolkit.to_wire() == dict(entry):
+        return toolkit
+    return _WireBuiltinEntry(deepcopy(dict(entry)))
 
 
 @dataclass_json
@@ -922,11 +1145,12 @@ class Agent(
     tools: Optional[List[Dict[str, Any]]] = field(default_factory=list, metadata=config(field_name="tools"))
 
     # Built-in worker toolkits enabled for this agent (``file`` / ``python`` /
-    # ``bash``). Forwarded verbatim: the worker validates and gates, not the SDK.
+    # ``bash``). Names are forwarded unchecked: the worker validates and gates, not
+    # the SDK. ``BashToolkit`` (or its dict form) sets bash's shell options.
     # ``None`` is omitted from the payload, so ``[]`` is how a caller clears them.
-    builtin_tools: Optional[List[str]] = field(
+    builtin_tools: Optional[List[BuiltinToolEntry]] = field(
         default=None,
-        metadata=config(field_name="builtinTools", exclude=lambda v: v is None),
+        metadata=config(field_name="builtinTools", encoder=_encode_builtin_tools, exclude=lambda v: v is None),
     )
 
     # Inspector and team mentalist/planner/supervisor/response-generator.
@@ -1217,7 +1441,8 @@ class Agent(
         ``builtin_tools`` is normalized here rather than in ``__post_init__`` so
         that ``agent.builtin_tools = "file"`` and ``agent.save(builtin_tools="file")``
         get the same list coercion the constructor gives — otherwise a bare string
-        reaches the wire as ``"builtinTools": "file"`` instead of ``["file"]``.
+        reaches the wire as ``"builtinTools": "file"`` instead of ``["file"]``, and a
+        bash options dict is not checked until save.
         """
         if name == "budget":
             coerced = self._coerce_budget(value, strict=True)
@@ -1788,7 +2013,8 @@ class Agent(
 
         Raises:
             ResourceError: If the agent has been deleted.
-            ValidationError: If an enum attribute shortcut has an unknown value.
+            ValidationError: If an enum attribute shortcut has an unknown value, or a
+                ``builtin_tools`` entry is invalid.
             ValueError: If child components are not saved and save_subcomponents is False
         """
         # Guard before any child component is saved and before before_save()
@@ -1800,6 +2026,11 @@ class Agent(
         for attr, enum_cls in _ENUM_FIELDS.items():
             if kwargs.get(attr) is not None and not isinstance(kwargs[attr], WireValue):
                 coerce_enum(kwargs[attr], enum_cls, label=attr)
+
+        # Check builtin_tools here, so a bad entry raises ValidationError itself rather than
+        # the generic save error, and before any child component is saved. Entries added in
+        # place (``agent.builtin_tools.append(...)``) never passed through ``__setattr__``.
+        _encode_builtin_tools(_normalize_builtin_tools(kwargs.get("builtin_tools", self.builtin_tools)))
 
         save_subcomponents = kwargs.pop("save_subcomponents", False)
 
@@ -3199,17 +3430,29 @@ class Agent(
 _dataclass_json_agent_from_dict = Agent.from_dict.__func__
 
 
-def _wrap_scalar_builtin_tools(kvs: Any) -> Any:
-    """Wrap a scalar ``builtinTools`` before dataclasses-json decodes it.
+def _hydrate_builtin_tools(kvs: Any) -> Any:
+    """Prepare a fetched ``builtinTools`` before dataclasses-json decodes it.
 
-    The ``List[str]`` decoder runs ahead of ``__init__``, so it would turn a
-    ``"file"`` into ``["f", "i", "l", "e"]`` and ``__setattr__``'s coercion would
-    never see the string. Mirrors the constructor's scalar guard for the decode
-    path. Returns a copy; the caller's dict is untouched.
+    A scalar is wrapped in a list: the ``List`` decoder runs ahead of ``__init__``,
+    so it would turn a ``"file"`` into ``["f", "i", "l", "e"]`` and ``__setattr__``'s
+    coercion would never see the string. Object entries are decoded leniently
+    (:func:`_hydrate_builtin_entry`): what the backend stored must not fail a read.
+    Returns a copy; the caller's dict is untouched.
     """
-    if isinstance(kvs, dict) and isinstance(kvs.get("builtinTools"), (str, bytes)):
-        kvs = dict(kvs)
-        kvs["builtinTools"] = [kvs["builtinTools"]]
+    if not isinstance(kvs, dict) or kvs.get("builtinTools") is None:
+        return kvs
+    value = kvs["builtinTools"]
+    if isinstance(value, (str, bytes, Mapping)):
+        value = [value]
+    if not isinstance(value, list):
+        return kvs
+    entries: List[Any] = []
+    seen_bash = False
+    for entry in value:
+        entries.append(_hydrate_builtin_entry(entry, after_bash=seen_bash))
+        seen_bash = seen_bash or _builtin_entry_name(entry) == "bash"
+    kvs = dict(kvs)
+    kvs["builtinTools"] = entries
     return kvs
 
 
@@ -3235,7 +3478,7 @@ def _agent_from_dict(cls, kvs: Any, *, infer_missing: bool = False) -> "Agent":
     if isinstance(kvs, dict) and not kvs.get("graph") and ("strategy" in kvs or "graphVersion" in kvs):
         # A non-graph agent may still report a strategy or graphVersion; neither applies without a graph.
         kvs = {key: value for key, value in kvs.items() if key not in ("strategy", "graphVersion")}
-    kvs = _wrap_scalar_builtin_tools(kvs)
+    kvs = _hydrate_builtin_tools(kvs)
     return _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
 
 
