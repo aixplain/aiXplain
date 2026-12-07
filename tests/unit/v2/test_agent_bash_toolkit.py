@@ -233,6 +233,11 @@ def test_options_on_another_toolkit_raise_before_the_engine_would_ignore_them(ai
     )
 
 
+def test_the_options_error_shows_an_enum_toolkit_as_its_name(aix):
+    with pytest.raises(ValidationError, match=r"^Built-in toolkit 'python' takes no options"):
+        aix.Agent(name="workspace-agent", builtin_tools=[{"toolkit": BuiltinToolkit.PYTHON, "timeout": 900}])
+
+
 def test_an_unknown_toolkit_name_in_a_dict_still_passes_unchecked(aix):
     """Names are the worker's to validate, in the dict form as in the string form."""
     agent = aix.Agent(name="workspace-agent", builtin_tools=[{"toolkit": "ruby"}])
