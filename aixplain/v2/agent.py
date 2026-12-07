@@ -885,7 +885,7 @@ class BashToolkit:
         agent = aix.Agent(
             name="Build agent",
             instructions="Build the project and run its tests.",
-            builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=1_000_000)],
+            builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=200_000)],
         )
 
     Args:
@@ -898,7 +898,7 @@ class BashToolkit:
     applies its own upper limits (operator settings that can change). A value above
     a limit is lowered to it, and the run result says so in ``result.warnings``.
 
-    The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 1000000}``.
+    The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 200000}``.
     With no option set, the entry is sent as the plain name ``"bash"``.
     """
 
@@ -1007,20 +1007,20 @@ def _coerce_builtin_entry(entry: Any) -> Any:
     name = _builtin_entry_name(entry)
     if name is None:
         raise ValidationError(
-            "A dict in builtin_tools needs a 'toolkit' key with the toolkit name, "
+            "A dict in builtin_tools needs a 'toolkit' key whose value is the toolkit name, "
             f"for example {{'toolkit': 'bash', 'timeout': 900}}. Got {dict(entry)!r}."
         )
     if name == "bash":
         return BashToolkit.from_dict(entry)
+    toolkit = entry["toolkit"].value if isinstance(entry["toolkit"], Enum) else entry["toolkit"]
     options = sorted(str(key) for key in entry if key != "toolkit")
     if options:
         raise ValidationError(
-            f"Built-in toolkit {entry['toolkit']!r} takes no options, but the entry sets {', '.join(options)}. "
+            f"Built-in toolkit {toolkit!r} takes no options, but the entry sets {', '.join(options)}. "
             f"Only 'bash' takes options ({', '.join(_BASH_OPTION_UNITS)}). "
-            f"Use the plain name {entry['toolkit']!r} instead."
+            f"Use the plain name {toolkit!r} instead."
         )
-    toolkit = entry["toolkit"]
-    return toolkit.value if isinstance(toolkit, Enum) else toolkit
+    return toolkit
 
 
 def _sets_options(entry: Any) -> bool:
