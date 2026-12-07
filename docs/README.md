@@ -130,13 +130,14 @@ aix = Aixplain()
 agent = aix.Agent(
     name="Build agent",
     instructions="Build the project and run its test suite.",
-    builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=1_000_000)],
+    builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=200_000)],
 )
 agent.save()
 
 result = agent.run("Run the full test suite and report the failures.")
 for warning in result.warnings:
     print(warning.message)
+# On a worker that allows 600 seconds at most, this prints:
 # Built-in toolkit 'bash' timeout value 900 exceeds AIXPLAIN_BASH_TIMEOUT_CAP_SECONDS (600s),
 # the longest one call may run on this worker. Each call now stops after 600s.
 ```
