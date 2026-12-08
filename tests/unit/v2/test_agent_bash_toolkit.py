@@ -218,6 +218,27 @@ def test_an_option_set_under_both_spellings_raises(aix):
         )
 
 
+def test_the_twice_message_names_both_spellings_in_either_order(aix):
+    with pytest.raises(ValidationError) as error:
+        aix.Agent(
+            name="workspace-agent",
+            builtin_tools=[{"toolkit": "bash", "maxOutputBytes": 2, "max_output_bytes": 1}],
+        )
+
+    assert str(error.value) == (
+        "The bash entry sets 'max_output_bytes' twice. Keep one of 'max_output_bytes' and 'maxOutputBytes'."
+    )
+
+
+def test_the_dataclasses_json_methods_use_the_wire_form():
+    """``BashToolkit`` is a ``@dataclass_json`` struct, like ``Budget``."""
+    toolkit = BashToolkit(timeout=900, max_output_bytes=10)
+
+    assert toolkit.to_dict() == {"toolkit": "bash", "timeout": 900, "maxOutputBytes": 10}
+    assert BashToolkit.from_dict(toolkit.to_dict()) == toolkit
+    assert BashToolkit().to_dict() == {"toolkit": "bash"}
+
+
 def test_a_dict_without_a_toolkit_raises_with_an_example(aix):
     with pytest.raises(ValidationError, match=r"needs a 'toolkit' key .* for example \{'toolkit': 'bash'"):
         aix.Agent(name="workspace-agent", builtin_tools=[{"timeout": 900}])
