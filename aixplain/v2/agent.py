@@ -2635,6 +2635,10 @@ class Agent(
             # offline. Also scope allowed_actions so as_tool() serializes them.
             tool.__dict__["actions"] = Actions(actions_map)
             tool.allowed_actions = list(actions_map.keys())
+        # The stored scope, not the snapshot's keys, is what the agent enables (ENG-4055).
+        stored_actions = entry.get("actions")
+        if isinstance(stored_actions, list) and stored_actions:
+            tool.allowed_actions = list(stored_actions)
         return tool
 
     @staticmethod
