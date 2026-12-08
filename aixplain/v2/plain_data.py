@@ -139,6 +139,14 @@ class WireValue(str):
     """An enum string decoded from a backend response, which input validation passes through."""
 
 
+class WireDict(dict):
+    """A dict decoded from a backend response that the SDK does not model.
+
+    Input validation passes it through, and it is sent back unchanged, so a fetched
+    resource saved without edits does not change server state.
+    """
+
+
 def wire_value(value: Any) -> Any:
     """Mark a decoded backend string as a :class:`WireValue`; use as a ``dataclasses_json`` field decoder."""
     return WireValue(value) if isinstance(value, str) and not isinstance(value, Enum) else value

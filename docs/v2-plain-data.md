@@ -79,7 +79,7 @@ an oversight, and the rest are guarded by
 | `AssetStatus` | input + output | `agent.status`, and a search filter. `AssetStatusValue`. |
 | `AttachmentType` | input | Session message attachments. `AttachmentTypeValue`. |
 | `AuthenticationScheme` | input | Integration connect. `AuthenticationSchemeValue`. |
-| `BuiltinToolkit` | input | `agent.builtin_tools`. No alias: the field takes plain strings and forwards them unchecked, since the worker validates and gates toolkits. |
+| `BuiltinToolkit` | input | `agent.builtin_tools`. No alias: the field takes plain strings and forwards them unchecked, since the worker validates and gates toolkits. `BashToolkit` (below) is the entry that carries options. |
 | `ContextOverflowStrategy` | input | `agent.context_overflow_strategy`; `none` opts out of condensation. `ContextOverflowStrategyValue`. |
 | `DataType` | input | `UtilityModelInput.type`, `Record.value_type`. `DataTypeValue`. |
 | `EmbeddingModel` | input | `AirParams.embedding_model`, `aix.Index.create(embedding_model=...)`. No `Literal` alias: the field also takes any embedding model ID, so an alias of the four members would reject valid input. |
@@ -123,6 +123,7 @@ promote the enum to *input* here and add its alias.
 | Struct | Dict form | Where it is accepted |
 | --- | --- | --- |
 | `APIKeyLimits` | `APIKeyLimitsDict` | `key.global_limits`, `key.asset_limits[*]` (PROD-2917) |
+| `BashToolkit` | `BashToolkitDict` | `agent.builtin_tools[*]`. The dict must name `"toolkit": "bash"`, because the list mixes toolkits. The wire key `maxOutputBytes` is accepted too. A fetched entry the SDK does not model stays a plain dict and is sent back unchanged |
 | `Budget` | `BudgetDict` | `agent.budget`, `ExecutionConfig.budget` |
 | `Condition` | `ConditionDict` | `Edge.condition` |
 | `Edge` | `EdgeDict` | `Graph.edges[*]` |
