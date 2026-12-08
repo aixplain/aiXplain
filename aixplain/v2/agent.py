@@ -33,7 +33,7 @@ from .exceptions import (
 )
 from .exceptions import create_operation_failed_error
 from .mixins import ToolableMixin
-from .plain_data import WireValue, coerce_enum, coerce_struct_list, struct_fields, wire_value
+from .plain_data import WireDict, WireValue, coerce_enum, coerce_struct, coerce_struct_list, struct_fields, wire_value
 from ..utils.user_info_utils import build_run_metadata
 
 from .resource import (
@@ -894,12 +894,14 @@ class Task:
             ]
 
 
-#: The options a ``bash`` entry in ``builtin_tools`` may set, as (field name, wire name).
+#: The unit of each option a ``bash`` entry in ``builtin_tools`` may set, for the error messages.
 #: The agent engine reads exactly these two (``_BASH_ENTRY_OPTIONS`` in its payload adapter).
-_BASH_OPTIONS: Tuple[Tuple[str, str], ...] = (("timeout", "timeout"), ("max_output_bytes", "maxOutputBytes"))
 _BASH_OPTION_UNITS = {"timeout": "seconds", "max_output_bytes": "bytes"}
+#: Wire spellings accepted in a bash dict besides the field names.
+_BASH_WIRE_ALIASES = {"maxOutputBytes": "max_output_bytes"}
 
 
+@dataclass_json
 @dataclass(kw_only=True)
 class BashToolkit:
     """The ``bash`` built-in toolkit with its shell options, for ``Agent.builtin_tools``.
@@ -927,9 +929,13 @@ class BashToolkit:
     With no option set, the entry is sent as the plain name ``"bash"``.
     """
 
-    timeout: Optional[int] = None
-    max_output_bytes: Optional[int] = None
+    # ``toolkit`` comes first so the wire object reads ``{"toolkit": "bash", ...}``.
     toolkit: Literal["bash"] = field(default="bash", repr=False)
+    timeout: Optional[int] = field(default=None, metadata=config(exclude=lambda v: v is None))
+    max_output_bytes: Optional[int] = field(
+        default=None,
+        metadata=config(field_name="maxOutputBytes", exclude=lambda v: v is None),
+    )
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Validate on construction and on every later assignment."""
@@ -948,12 +954,14 @@ class BashToolkit:
 
     def to_wire(self) -> Union[str, Dict[str, Any]]:
         """Return the ``builtinTools`` entry: the plain name ``"bash"``, or an object with the options set."""
-        options = {wire: getattr(self, name) for name, wire in _BASH_OPTIONS if getattr(self, name) is not None}
-        return {"toolkit": "bash", **options} if options else "bash"
+        wire = self.to_dict()
+        return wire if len(wire) > 1 else "bash"
 
     @classmethod
-    def from_dict(cls, value: Any) -> "BashToolkit":
+    def _coerce(cls, value: Any) -> "BashToolkit":
         """Build a ``BashToolkit`` from a ``BashToolkitDict``; ``maxOutputBytes`` is accepted too.
+
+        Not ``from_dict``: ``@dataclass_json`` owns that name, as the decoder of the wire form.
 
         Raises:
             ValidationError: If the dict does not name ``bash``, sets an unknown option,
@@ -962,26 +970,20 @@ class BashToolkit:
         if isinstance(value, cls):
             return value
         if not isinstance(value, Mapping) or _builtin_entry_name(value) != "bash":
-            raise ValidationError(f"BashToolkit.from_dict needs a dict with 'toolkit': 'bash', got {value!r}.")
-        wire_to_field = {wire: name for name, wire in _BASH_OPTIONS}
-        kwargs: Dict[str, Any] = {}
-        unknown: List[str] = []
-        for key, item in value.items():
-            if key == "toolkit":
-                continue
-            name = key if key in _BASH_OPTION_UNITS else wire_to_field.get(key)
-            if name is None:
-                unknown.append(str(key))
-            elif name in kwargs:
-                raise ValidationError(f"The bash entry sets {name!r} twice. Keep one of {name!r} and {key!r}.")
-            else:
-                kwargs[name] = item
+            raise ValidationError(f"BashToolkit needs a dict with 'toolkit': 'bash', got {value!r}.")
+        # The name was matched as the engine reads it (``" Bash "`` is bash), so it is not passed on.
+        options = {key: item for key, item in value.items() if key != "toolkit"}
+        for alias, name in _BASH_WIRE_ALIASES.items():
+            if alias in options and name in options:
+                raise ValidationError(f"The bash entry sets {name!r} twice. Keep one of {name!r} and {alias!r}.")
+        # Checked here rather than left to ``coerce_struct``, whose message would also list ``toolkit``.
+        accepted = [name for name in struct_fields(cls) if name != "toolkit"]
+        unknown = sorted(str(key) for key in options if key not in accepted and key not in _BASH_WIRE_ALIASES)
         if unknown:
             raise ValidationError(
-                f"Unknown bash toolkit option(s): {', '.join(sorted(unknown))}. "
-                f"Accepted options: {', '.join(_BASH_OPTION_UNITS)}."
+                f"Unknown bash toolkit option(s): {', '.join(unknown)}. Accepted options: {', '.join(accepted)}."
             )
-        return cls(**kwargs)
+        return coerce_struct(options, cls, label="bash toolkit", aliases=_BASH_WIRE_ALIASES)
 
 
 class _BashToolkitDictRequired(TypedDict):
@@ -1004,10 +1006,6 @@ class BashToolkitDict(_BashToolkitDictRequired, total=False):
 BuiltinToolEntry = Union[str, BuiltinToolkit, BashToolkit, BashToolkitDict]
 
 
-class _WireBuiltinEntry(dict):
-    """A fetched ``builtinTools`` object the SDK does not model, kept verbatim so a re-save sends it back unchanged."""
-
-
 def _builtin_entry_name(entry: Any) -> Optional[str]:
     """The toolkit an entry names, stripped and lower-cased as the engine reads it; ``None`` if it names none."""
     if isinstance(entry, BashToolkit):
@@ -1027,7 +1025,7 @@ def _coerce_builtin_entry(entry: Any) -> Any:
     """
     if isinstance(entry, Enum):
         return entry.value
-    if not isinstance(entry, Mapping) or isinstance(entry, _WireBuiltinEntry):
+    if not isinstance(entry, Mapping) or isinstance(entry, WireDict):
         return entry
     name = _builtin_entry_name(entry)
     if name is None:
@@ -1036,7 +1034,7 @@ def _coerce_builtin_entry(entry: Any) -> Any:
             f"for example {{'toolkit': 'bash', 'timeout': 900}}. Got {dict(entry)!r}."
         )
     if name == "bash":
-        return BashToolkit.from_dict(entry)
+        return BashToolkit._coerce(entry)
     toolkit = entry["toolkit"].value if isinstance(entry["toolkit"], Enum) else entry["toolkit"]
     options = sorted(str(key) for key in entry if key != "toolkit")
     if options:
@@ -1061,11 +1059,11 @@ def _check_bash_options_apply(entries: List[Any]) -> None:
     The engine applies only the first ``bash`` entry's options. So
     ``["bash", BashToolkit(timeout=900)]``, the result of appending to a fetched
     list, would run with the 60 second default and only a warning on the run.
-    A fetched entry (:class:`_WireBuiltinEntry`) is exempt: a read must not fail.
+    A fetched entry (:class:`WireDict`) is exempt: a read must not fail.
     """
     bash = [entry for entry in entries if _builtin_entry_name(entry) == "bash"]
     for entry in bash[1:]:
-        if _sets_options(entry) and not isinstance(entry, _WireBuiltinEntry):
+        if _sets_options(entry) and not isinstance(entry, WireDict):
             raise ValidationError(
                 f"builtin_tools lists 'bash' {len(bash)} times, and the worker applies only the first "
                 f"bash entry's options. The options of {entry!r} would be ignored. "
@@ -1105,7 +1103,7 @@ def _encode_builtin_tools(value: Optional[List[Any]]) -> Optional[List[Any]]:
     for entry in entries:
         if isinstance(entry, BashToolkit):
             wire.append(entry.to_wire())
-        elif isinstance(entry, _WireBuiltinEntry):
+        elif isinstance(entry, WireDict):
             wire.append(deepcopy(dict(entry)))
         else:
             wire.append(entry)
@@ -1117,7 +1115,7 @@ def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
 
     An object becomes a :class:`BashToolkit` only when that encodes back to exactly the
     same object, and only for the first ``bash`` entry: the engine ignores the options
-    of later ones. Anything else is kept verbatim (:class:`_WireBuiltinEntry`), so a
+    of later ones. Anything else is kept verbatim (:class:`WireDict`), so a
     fetched agent saved without edits sends its list back unchanged.
     """
     if not isinstance(entry, Mapping):
@@ -1125,12 +1123,12 @@ def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
     toolkit = None
     if not after_bash:
         try:
-            toolkit = BashToolkit.from_dict(entry)
+            toolkit = BashToolkit._coerce(entry)
         except ValidationError:
             pass
     if toolkit is not None and toolkit.to_wire() == dict(entry):
         return toolkit
-    return _WireBuiltinEntry(deepcopy(dict(entry)))
+    return WireDict(deepcopy(dict(entry)))
 
 
 class AgentSearchParams(BaseSearchParams):
