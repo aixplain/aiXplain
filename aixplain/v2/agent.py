@@ -338,11 +338,14 @@ class AgentRunParams(BaseRunParams):
         tasks: List of tasks for the agent
         prompt: Custom prompt override
         history: Conversation history
-        execution_params: Execution parameters (maxTokens, etc.). Passing
-            ``max_iterations`` here is deprecated; set ``agent.budget.max_iterations``
-            instead. A deprecated value is folded into ``budget.max_iterations``
-            (the agent's budget wins on conflict) and the standalone key is not
-            emitted.
+        execution_params: Execution parameters (maxTokens, etc.). A ``budget``
+            here (a ``Budget`` or a dict) caps this run only: each field it sets
+            wins over the same field of ``agent.budget``, and the other fields
+            come from ``agent.budget``. An unknown budget field is not sent, with
+            a warning. Passing ``max_iterations`` here is deprecated; set
+            ``agent.budget.max_iterations`` instead. A deprecated value is folded
+            into ``budget.max_iterations`` (the budget wins on conflict) and the
+            standalone key is not emitted.
         criteria: Criteria for evaluation
         evolve: Evolution parameters
         identifier: End-user identity for this run. The agents runtime treats
@@ -408,7 +411,9 @@ class Budget:
     The same object serves two roles: ``agent.save()`` persists it as the agent's
     default budget, and ``agent.run(...)`` sends its current state as the run-time
     budget (the backend merges the run-time budget field-by-field over the
-    persisted default). The Python API is snake_case; serialization produces the
+    persisted default). A cap in ``execution_params={"budget": {...}}`` applies to
+    that run only and wins over the same field of ``agent.budget``; the other
+    fields still come from ``agent.budget``. The Python API is snake_case; serialization produces the
     agreed camelCase wire keys (``maxCost`` / ``maxDurationSeconds`` /
     ``maxIterations``). All fields are optional and ``None`` fields are dropped
     from ``to_dict()``.
@@ -1830,7 +1835,14 @@ class Agent(
         agent_duration = self._normalize_budget(getattr(self, "budget", None) or Budget()).get("maxDurationSeconds")
         if session_config is None:
             params = {self._EXEC_PARAMS_MAP.get(k, k): v for k, v in (execution_params or {}).items()}
-            candidates: List[Any] = [agent_duration, params.get("maxTime")]
+            run_budget = params.get("budget")
+            run_duration = (
+                self._normalize_budget(run_budget).get("maxDurationSeconds")
+                if isinstance(run_budget, (dict, Budget))
+                else None
+            )
+            # The caller's run budget wins over the agent's (see ``_merge_run_budget``).
+            candidates: List[Any] = [run_duration, agent_duration, params.get("maxTime")]
         else:
             if isinstance(session_config, dict):
                 session_budget = session_config.get("budget")
@@ -1840,8 +1852,9 @@ class Agent(
                 session_params = getattr(session_config, "execution_params", None)
             session_params = {self._EXEC_PARAMS_MAP.get(k, k): v for k, v in (session_params or {}).items()}
             candidates = [
-                self._normalize_budget(session_budget or {}).get("maxDurationSeconds"),
+                # A budget the caller put in the run's execution_params wins (see ``_merge_run_budget``).
                 self._normalize_budget(session_params.get("budget") or {}).get("maxDurationSeconds"),
+                self._normalize_budget(session_budget or {}).get("maxDurationSeconds"),
                 session_params.get("maxTime"),
                 agent_duration,
             ]
@@ -1874,6 +1887,43 @@ class Agent(
         normalized = {cls._BUDGET_PARAMS_MAP.get(k, k): v for k, v in raw.items()}
         # Never emit null fields.
         return {k: v for k, v in normalized.items() if v is not None}
+
+    @classmethod
+    def _merge_run_budget(cls, base: dict, run_budget: Any, *, stacklevel: int) -> dict:
+        """Merge the caller's run budget over ``base`` (a camelCase wire dict), field by field.
+
+        A field the caller sets for the run wins. The other fields keep their value
+        in ``base`` (the agent's or the session's budget). A ``None`` field counts as
+        not set. A key that is not a budget field is not sent, with a warning: the
+        caller asked for a cap that the run would otherwise not have.
+
+        Args:
+            base: The budget the run gets without the caller's run budget.
+            run_budget: ``execution_params["budget"]``: a ``Budget``, a dict with
+                snake_case or camelCase keys, or ``None``.
+            stacklevel: The ``warnings.warn`` stacklevel as counted from the function
+                that calls this helper. It points the warning at the caller's ``run``.
+
+        Returns:
+            dict: The merged camelCase wire dict. ``base`` is not changed.
+
+        Raises:
+            TypeError: If *run_budget* is neither ``None``, a dict, nor a ``Budget``.
+        """
+        if run_budget is None:
+            return dict(base)
+        if not isinstance(run_budget, (dict, Budget)):
+            raise TypeError(f"execution_params['budget'] must be a Budget or a dict, got {type(run_budget).__name__}")
+        run = cls._normalize_budget(run_budget)
+        unknown = sorted(key for key in run if key not in cls._BUDGET_PARAMS_MAP.values())
+        if unknown:
+            warnings.warn(
+                f"execution_params['budget'] has unknown field(s) {', '.join(unknown)}. They are not sent. "
+                f"Accepted fields: {', '.join(_BUDGET_FIELDS)}.",
+                UserWarning,
+                stacklevel=stacklevel + 1,
+            )
+        return {**base, **{key: value for key, value in run.items() if key not in unknown}}
 
     @classmethod
     def _coerce_budget(cls, budget: Optional[Union[Dict, "Budget"]], strict: bool = False) -> Optional["Budget"]:
@@ -3381,10 +3431,17 @@ class Agent(
         # ``getattr`` (not ``self.budget``) mirrors the defensive reads above so a
         # test-constructed agent (``Agent.__new__`` bypassing ``__init__``) still
         # works; a missing/None budget is treated as an empty one.
-        budget = getattr(self, "budget", None) or Budget()
+        # The caller's own ``execution_params["budget"]`` is merged over it field by
+        # field: a cap the caller sets for this run wins, the others come from the agent.
+        run_budget = execution_params.pop("budget", None)
+        budget = self._merge_run_budget(
+            self._normalize_budget(getattr(self, "budget", None) or Budget()),
+            run_budget,
+            stacklevel=_caller_stacklevel() if run_budget is not None else 1,
+        )
 
         # Deprecated run-time ``max_iterations`` exec param: fold into the run-time
-        # budget (the agent's budget wins on conflict) and stop emitting a standalone
+        # budget (the budget wins on conflict) and stop emitting a standalone
         # ``executionParams.maxIterations``. ``max_iterations`` is not in
         # ``_EXEC_PARAMS_MAP``, so a snake_case key passes through unmapped — accept
         # both spellings here (mirrors ExecutionConfig.to_api_dict in session.py).

@@ -646,7 +646,13 @@ class ExecutionConfig:
         if "expectedOutput" in normalized:
             normalized["expectedOutput"] = expected_output_to_wire(normalized["expectedOutput"])
         # Resolve the run-time budget first so the deprecated fold can defer to it.
-        budget = self.budget
+        # A budget the caller put in ``execution_params`` is merged over the session's
+        # budget field by field, the same rule as a direct run (``Agent._merge_run_budget``).
+        budget: Any = self.budget
+        run_budget = normalized.pop("budget", None)
+        if run_budget is not None:
+            base = Agent._normalize_budget(budget) if budget is not None else {}
+            budget = Agent._merge_run_budget(base, run_budget, stacklevel=2)
 
         # Deprecated run-time ``max_iterations`` exec param: fold into the budget
         # (Budget wins on conflict) and stop emitting a standalone maxIterations.
