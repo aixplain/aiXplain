@@ -86,6 +86,9 @@ agent.save()
 
 result = agent.run("Summarize this week's AI news in three bullets.")
 print(result.status, result.used_credits, len(result.data.steps))
+
+# One run with a higher time limit: the other limits still come from agent.budget.
+result = agent.run("Write a long report.", execution_params={"budget": {"max_duration_seconds": 600}})
 ```
 
 - **Budgets** cap cost, time and steps per run.
