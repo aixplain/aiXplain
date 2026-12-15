@@ -324,6 +324,20 @@ class AgentProgressTracker:
         self._spinner_frames[step_id] = (frame_index + 1) % len(self.SPINNER_FRAMES)
         return self.SPINNER_FRAMES[frame_index]
 
+    @staticmethod
+    def _payload_steps(payload: Any) -> Optional[List[Dict]]:
+        """Prefer populated data steps, falling back to live progress when data is empty."""
+        if not isinstance(payload, dict):
+            return None
+        found = None
+        for key in ("data", "progress"):
+            section = payload.get(key)
+            if isinstance(section, dict) and isinstance(section.get("steps"), list):
+                found = section["steps"]
+                if found:
+                    return found
+        return found
+
     def _parse_steps(self, response: Any) -> List[Dict]:
         """Extract and normalize steps from poll response.
 
@@ -338,12 +352,9 @@ class AgentProgressTracker:
         # without a full recursive serialization of the response on every
         # poll (BUG-949). ``_normalize_steps`` copies each step, so aliasing
         # the raw payload here is safe.
-        raw_data = getattr(response, "_raw_data", None)
-        if isinstance(raw_data, dict):
-            data = raw_data.get("data")
-            if isinstance(data, dict) and isinstance(data.get("steps"), list):
-                steps = data["steps"]
-                return self._normalize_steps(steps, parent_id=None) if steps else []
+        steps = self._payload_steps(getattr(response, "_raw_data", None))
+        if steps is not None:
+            return self._normalize_steps(steps, parent_id=None)
 
         raw = {}
         if hasattr(response, "to_dict"):
@@ -354,18 +365,9 @@ class AgentProgressTracker:
         if not raw and hasattr(response, "_raw_data"):
             raw = response._raw_data or {}
 
-        # Try multiple known locations for steps
-        steps = None
-        try:
-            steps = raw.get("_raw_data", {}).get("data", {}).get("steps")
-        except Exception:
-            pass
-
+        steps = self._payload_steps(raw.get("_raw_data"))
         if steps is None:
-            try:
-                steps = raw.get("data", {}).get("steps")
-            except Exception:
-                pass
+            steps = self._payload_steps(raw)
 
         if steps is None and hasattr(response, "steps"):
             steps = response.steps
@@ -583,7 +585,7 @@ class AgentProgressTracker:
     def _get_label(self, step: Dict, field_type: str, step_idx: int) -> str:
         """Determine semantic label based on step context."""
         unit = step.get("unit") or {}
-        unit_type = unit.get("type", "").lower() if isinstance(unit, dict) else ""
+        unit_type = (unit.get("type") or "").lower() if isinstance(unit, dict) else ""
 
         agent_field = step.get("agent") or step.get("agent_name") or ""
         if isinstance(agent_field, dict):
@@ -650,7 +652,7 @@ class AgentProgressTracker:
         unit = step.get("unit") or {}
         if isinstance(unit, dict):
             unit_name = unit.get("name") or unit.get("id") or step.get("action") or "Unknown"
-            unit_type = unit.get("type", "").lower()
+            unit_type = (unit.get("type") or "").lower()
         else:
             unit_name = step.get("action") or str(unit)
             unit_type = ""
@@ -658,6 +660,14 @@ class AgentProgressTracker:
         target = _delegation_target(step) if _is_delegation(step) else None
         if target:
             unit_name = f"{unit_name} → {target}"
+
+        if isinstance(unit, dict):
+            function = unit.get("function")
+            function_type = unit.get("function_type", unit.get("functionType"))
+            if function and function != unit_name:
+                unit_name = function if unit_name == "Unknown" else f"{unit_name} · {function}"
+            if function_type:
+                unit_name = f"{unit_name} ({function_type})"
 
         if unit_type == "tool":
             agent_action_part = f"{agent_name} ⚒ {unit_name}"
