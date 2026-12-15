@@ -716,8 +716,12 @@ class AgentResponseData:
 class AgentRunResult(Result):
     """Result from running an agent.
 
-    Live steps are available in ``progress["steps"]`` when supplied by the platform.
-    Both these and ``data.steps`` may include nested steps. Each step's ``unit``
+    Use ``result.data.steps`` to read steps while the run is in progress and after
+    it completes. If those steps are empty or unavailable, the progress tracker
+    falls back to ``result.progress["steps"]`` when supplied by the platform.
+    ``result.progress`` can be ``None`` after completion.
+
+    Steps may include nested subagent steps. Each step's ``unit``
     dictionary can carry optional, nullable ``function`` and ``function_type`` strings.
     """
 
