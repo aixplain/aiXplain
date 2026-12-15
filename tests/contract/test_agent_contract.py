@@ -123,3 +123,35 @@ def test_refused_agent_run_raises_with_the_platform_code(
 
     assert raised.value.status_code == status and message in str(raised.value)
     assert len(platform.sent("POST", "/run")) == 1
+
+
+def test_live_progress_exposes_and_displays_nested_functions(aix, platform: PlatformStub) -> None:
+    from aixplain import AgentProgressTracker
+
+    platform.serve("backend/agent-detail").serve("backend/agent-poll-progress-steps")
+    agent = aix.Agent.get(AGENT_ID)
+    result = agent.poll("req-contract-agent-1")
+    expected = load_recording("backend/agent-poll-progress-steps")["response"]["json"]["progress"]
+    assert result.progress == expected
+    assert result.to_dict()["progress"] == expected
+
+    tracker = AgentProgressTracker(agent.poll)
+    first, delegation = tracker._parse_steps(result)
+    assert tracker._format_step_line(first, 0, "").endswith("Custom.V2/QA")
+    child = delegation["steps"][0]
+    assert "text-to-image-generation (ai)" in tracker._format_step_line(child, 0, "")
+    assert result.progress == expected
+
+
+@pytest.mark.parametrize("progress", [{}, {"steps": None}, {"steps": []}])
+def test_progress_keeps_empty_steps_independent_of_data(progress) -> None:
+    from aixplain import AgentProgressTracker, AgentRunResult
+
+    step = {"unit": {"name": "Search", "function": None, "function_type": "ai"}}
+    result = AgentRunResult.from_dict(
+        {"status": "IN_PROGRESS", "completed": False, "progress": progress, "data": {"steps": [step]}}
+    )
+    assert result.progress == progress
+    tracker = AgentProgressTracker(lambda _: result)
+    (parsed,) = tracker._parse_steps(result)
+    assert tracker._format_step_line(parsed, 0, "").endswith("Search (ai)")

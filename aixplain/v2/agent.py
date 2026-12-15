@@ -714,7 +714,12 @@ class AgentResponseData:
 @dataclass_json
 @dataclass
 class AgentRunResult(Result):
-    """Result from running an agent."""
+    """Result from running an agent.
+
+    Live steps are available in ``progress["steps"]`` when supplied by the platform.
+    Both these and ``data.steps`` may include nested steps. Each step's ``unit``
+    dictionary can carry optional, nullable ``function`` and ``function_type`` strings.
+    """
 
     data: Optional[Union[AgentResponseData, Text]] = None  # Override type from base class
     session_id: Optional[Text] = field(default=None, metadata=config(field_name="sessionId"))
@@ -730,6 +735,7 @@ class AgentRunResult(Result):
     warnings: Optional[List[AgentWarning]] = field(
         default_factory=list, metadata=config(decoder=AgentWarning._coerce_list)
     )
+    progress: Optional[Dict[str, Any]] = field(default=None, metadata=config(exclude=lambda value: value is None))
 
     def __post_init__(self) -> None:
         """Promote diagnostic codes, the structured error and warnings the backend nests under ``data``.
