@@ -1,0 +1,35 @@
+{
+  "contract": "File asset add folder response.",
+  "endpoint": {
+    "method": "POST",
+    "host": "backend",
+    "path": "/sdk/file-asset/{id}/folder"
+  },
+  "request": {},
+  "response": {
+    "status": 201,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "id": "plots",
+      "name": "plots",
+      "description": "",
+      "fileType": "folder",
+      "ext": null,
+      "size": null,
+      "status": "onboarded",
+      "createdAt": "2026-09-01T10:00:00.000Z",
+      "timeToLive": null
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend src/file-asset/controllers/file-asset.sdk.controller.ts:491-515",
+      "platform-backend src/file-asset/dto/file-asset.dto.ts:7-19"
+    ]
+  }
+}
