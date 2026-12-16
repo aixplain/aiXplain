@@ -19,6 +19,11 @@ def _agent():
     return agent
 
 
+def _new_session_config(agent):
+    """The ``executionConfig`` of the session ``run()`` created: every run goes through one (ENG-3907)."""
+    return agent.context.Session.call_args.kwargs["execution_config"]
+
+
 def test_unknown_kwarg_warns_and_is_still_sent():
     agent = _agent()
     with pytest.warns(UserWarning, match="tags") as record:
@@ -45,16 +50,14 @@ def test_declared_kwargs_do_not_warn():
             progress_format=None,
         )
 
-    body = agent.context.client.request.call_args.kwargs["json"]
-    assert body["identifier"] == "end-user-1"
+    assert _new_session_config(agent).identifier == "end-user-1"
 
 
 def test_identifier_is_sent_unchanged():
     agent = _agent()
     agent.run(query="q", identifier="end-user-1")
 
-    call = agent.context.client.request.call_args
-    assert call.kwargs["json"]["identifier"] == "end-user-1"
+    assert _new_session_config(agent).identifier == "end-user-1"
 
 
 def test_session_path_warns_before_running():
