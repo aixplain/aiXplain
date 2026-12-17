@@ -3073,7 +3073,12 @@ class Agent(
 
     @staticmethod
     def _input_values_for_api(inputs: Any) -> Dict[str, Any]:
-        """Extract changed/non-null model input values into a plain dict."""
+        """Extract non-null model input values into a plain dict.
+
+        A value still at the model's catalog default keeps the camelCase name, which the
+        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value the
+        user changed may alter how the agent runs.
+        """
         if inputs is None:
             return {}
 
@@ -3082,7 +3087,22 @@ class Agent(
         else:
             raw = {key: value for key, value in vars(inputs).items() if not key.startswith("_")}
 
-        return {Agent._model_input_wire_name(key): value for key, value in raw.items() if value is not None}
+        names = {
+            key: Agent._snake_to_camel(key)
+            if Agent._is_catalog_default(inputs, key, value)
+            else Agent._model_input_wire_name(key)
+            for key, value in raw.items()
+        }
+        return {names[key]: value for key, value in raw.items() if value is not None}
+
+    @staticmethod
+    def _is_catalog_default(inputs: Any, key: str, value: Any) -> bool:
+        """Whether *value* is the default the model's catalog entry gave this input."""
+        from .actions import Inputs
+
+        spec = inputs.get(key) if isinstance(inputs, Inputs) else None
+        default = getattr(spec, "_default_value", None)
+        return default is not None and value == default
 
     # The agent engine reads these three in snake_case only; a camelCase name is dropped there.
     _SNAKE_CASE_MODEL_INPUTS: ClassVar[Dict[str, str]] = {

@@ -363,3 +363,24 @@ class TestModelParameters:
             "repetitionPenalty": 1.15,
             "reasoningEffort": "low",
         }
+
+    def test_untouched_catalog_defaults_do_not_start_to_act(self):
+        """A model's own defaults keep the names the engine ignores; only a changed value takes effect."""
+        llm = Model.from_dict(
+            {
+                "id": ASSET_ID,
+                "name": "llm",
+                "params": [
+                    {"name": name, "required": False, "dataType": "number", "defaultValues": [{"value": value}]}
+                    for name, value in {"topP": 0.8, "topK": 40, "maxTokens": 200}.items()
+                ],
+            }
+        )
+
+        def sent() -> dict:
+            agent = _bound(Agent(name="a", llm=llm))
+            return {item["name"]: item["value"] for item in agent.build_save_payload()["model"]["parameters"]}
+
+        assert sent() == {"topP": 0.8, "topK": 40, "maxTokens": 200}
+        llm.inputs["topP"] = 0.5
+        assert sent() == {"top_p": 0.5, "topK": 40, "maxTokens": 200}
