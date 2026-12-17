@@ -31,6 +31,18 @@ from aixplain import (
     Task,
     TaskDict,
 )
+from aixplain import (
+    EffortPolicy,
+    EffortPolicyDict,
+    EffortRouter,
+    EffortRouterDict,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
+)
 from aixplain import ProgressFormat, ProgressFormatValue
 from aixplain import APIKeyLimits, APIKeyLimitsDict, TokenType, TokenTypeValue
 from aixplain import UtilityModelInput, UtilityModelInputDict
@@ -91,6 +103,11 @@ STRUCT_DICTS = [
     (Graph, GraphDict),
     (RetryPolicy, RetryPolicyDict),
     (StaticGraphStrategy, StaticGraphStrategyDict),
+    (EffortPolicy, EffortPolicyDict),
+    (EffortRouter, EffortRouterDict),
+    (SkillJudge, SkillJudgeDict),
+    (ToolOverride, ToolOverrideDict),
+    (ToolResultTrim, ToolResultTrimDict),
 ]
 
 #: Keys a dict form requires though its dataclass defaults them. ``BashToolkit`` knows

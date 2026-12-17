@@ -35,6 +35,12 @@ Constructor parameters (all verified against the SDK):
 | `files` | `[]` | `aix.File` objects/dicts/ids permanently attached to the agent — each must be `save()`d first (see Files). |
 | `budget` | `Budget(None, None, None)` | Cost / duration / iteration caps. Always present; all-`None` means no enforcement. |
 | `context_overflow_strategy` | `None` | `"truncate"` (engine default) \| `"summarize"` — how the working context is trimmed. |
+| `effort_policy` | `None` | `EffortPolicy` or dict: reasoning effort per step, a router for messages that need no tool, a cap on tool calls per turn. |
+| `thinking_deadline_seconds` / `after_tool_thinking_deadline_seconds` | `None` | Longest silent thinking of one model call. Streamed runs only: no effect on `agent.run()` today. |
+| `tool_result_max_chars` / `tool_result_max_chars_by_tool` | `None` | Most characters of a tool result the model reads (0 = no limit, else at least 64). |
+| `tool_overrides` | `None` | `{tool: {"name", "description", "parameters"}}` as the model sees the tool. |
+| `tool_result_trim` | `None` | `{tool: {"keep_fields", "max_items", "max_words"}}` for JSON results. |
+| `skill_judge` | `None` | `SkillJudge` or dict: tuning of the judge for `activation: auto` skills. Saved only, not per run. |
 | `planner` / `supervisor` / `response_generator` | `None` | LLM overrides for the coordination micro-agents. A `Model`, model id str, or dict — **not** an asset path (same `model.Invalid id` trap as `llm`). (Renamed from `planner_id` / `supervisor_id`; `response_generator` is new and serializes to the wire key `responder`.) |
 | `max_iterations` | `None` | **Deprecated.** Constructor value is folded into `budget.max_iterations` with a `DeprecationWarning`. |
 | `max_tokens` | `2048` | Caps **output** tokens. |

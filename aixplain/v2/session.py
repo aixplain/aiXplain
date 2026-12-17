@@ -20,7 +20,8 @@ from .enums import AttachmentType
 from .exceptions import APIError, ResourceError, ValidationError
 from .file import File
 from ..utils.url_safety import _env_flag
-from .plain_data import WireValue, coerce_enum, struct_fields, wire_value
+from .plain_data import WireDict, WireValue, coerce_enum, struct_fields, wire_value
+from .speed_settings import RUN_WIRE_KEYS, run_params_to_wire
 
 if TYPE_CHECKING:
     from .agent import Budget, BudgetDict
@@ -51,6 +52,7 @@ EXECUTION_PARAMS_MAP: Dict[str, str] = {
     "max_tokens": "maxTokens",
     "max_time": "maxTime",
     "expected_output": "expectedOutput",
+    **RUN_WIRE_KEYS,
 }
 
 
@@ -79,7 +81,7 @@ def _normalize_execution_params(params: Optional[Dict[str, Any]]) -> Optional[Di
         key = EXECUTION_PARAMS_MAP[attr]
         if normalized.get(key) is not None and not isinstance(normalized[key], WireValue):
             normalized[key] = coerce_enum(normalized[key], enum_cls, label=attr).value
-    return normalized
+    return run_params_to_wire(normalized)
 
 
 _HOSTED_SCHEMES = ("http://", "https://", "s3://")
@@ -622,6 +624,9 @@ class ExecutionConfig:
             for key in ("outputFormat", "contextOverflowStrategy"):
                 if key in value:
                     value[key] = wire_value(value[key])
+            for key in RUN_WIRE_KEYS.values():
+                if isinstance(value.get(key), dict):
+                    value[key] = WireDict(value[key])
         if name == "budget":
             from .agent import Agent
 
@@ -779,6 +784,13 @@ class ExecutionConfig:
                     f"Accepted fields: {', '.join(_EXECUTION_CONFIG_FIELDS)}."
                 )
             config = cls.from_dict(value)
+            # ``from_dict`` took the speed settings for backend data, which is not
+            # checked or converted. This is caller input: put it back as written.
+            params = value.get("execution_params") or value.get("executionParams")
+            if isinstance(params, dict) and config.execution_params:
+                speed = {key: params[key] for key in RUN_WIRE_KEYS.values() if key in params}
+                if speed:
+                    config.execution_params = {**config.execution_params, **speed}
             # ``from_dict`` -> ``__post_init__`` coerces the budget permissively,
             # because it also serves deserialization. This is caller input, so
             # re-run the check strictly.

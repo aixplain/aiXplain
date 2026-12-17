@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added: speed settings on an agent
+
+- `aix.Agent` has `effort_policy`, `thinking_deadline_seconds`,
+  `after_tool_thinking_deadline_seconds`, `tool_result_max_chars`,
+  `tool_result_max_chars_by_tool`, `tool_overrides`, `tool_result_trim` and
+  `skill_judge`. They are saved with the agent, loaded back, duplicated, and used
+  by every later run. A setting left unset is not sent.
+- Each takes a dataclass (`EffortPolicy`, `EffortRouter`, `ToolOverride`,
+  `ToolResultTrim`, `SkillJudge`) or a plain dict in snake_case or camelCase. An
+  unknown key raises a `ValidationError` (a `ValueError`) that names it. Tool names
+  used as keys are sent as written.
+- One run, or a session, can override each but `skill_judge` through
+  `execution_params`. `effort_policy=False`, `tool_result_trim=False` and a deadline
+  of `0` turn a saved setting off for that run.
+- The two thinking deadlines act on streamed runs only, so they have no effect on
+  `agent.run()` today.
+- Needs a backend and an agent engine with these settings. An agent loaded from an
+  older backend has them all as `None`.
+
+### Fixed: model inputs `top_p`, `top_k` and `max_tokens` on an agent's model
+
+- Set through a `Model` (`llm.inputs.top_p = 0.9`), these three were sent as `topP`,
+  `topK` and `maxTokens`, names the agent engine does not read, so they had no
+  effect. They are now sent in snake_case. Save an agent again to repair it.
+
 ### Security: key handling, attachments, skill downloads and telemetry (BUG-948)
 
 - `Aixplain(api_key=...)` no longer writes the key into `os.environ`
