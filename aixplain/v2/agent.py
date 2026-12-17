@@ -1235,7 +1235,9 @@ class Agent(
     A run's value wins over the saved one. ``effort_policy`` is merged field by field
     and the settings keyed by tool are merged by tool. For one run,
     ``effort_policy=False``, ``tool_result_trim=False`` or a deadline of ``0`` turns the
-    saved setting off. Tool names used as keys are sent as written.
+    saved setting off. Tool names used as keys are sent as written. A run sends the
+    settings this object holds, over the saved ones: get an old object again before you
+    run it, and save after you set a field back to ``None``.
     """
 
     RESOURCE_PATH = "v2/agents"

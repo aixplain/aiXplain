@@ -26,6 +26,8 @@
 - Set through a `Model` (`llm.inputs.top_p = 0.9`), these three were sent as `topP`,
   `topK` and `maxTokens`, names the agent engine does not read, so they had no
   effect. They are now sent in snake_case. Save an agent again to repair it.
+- `llm.inputs.max_tokens` still has no effect on `agent.run()`, which sends the
+  agent's own limit: set `agent.max_tokens` instead.
 
 ### Security: key handling, attachments, skill downloads and telemetry (BUG-948)
 
