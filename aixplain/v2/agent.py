@@ -1216,8 +1216,8 @@ class Agent(
         effort_policy: How much the model reasons at each step, and how many tools a turn
             may call (:class:`~aixplain.v2.speed_settings.EffortPolicy` or a dict).
         thinking_deadline_seconds: How long one model call may think before its first
-            word; past it the call is made again without thinking. Streamed runs only:
-            it has no effect on ``agent.run()`` today.
+            word; past it the call is made again without thinking. The provider still
+            bills the dropped call, which is not in the run's usage.
         after_tool_thinking_deadline_seconds: The same for a call that reads a tool's
             result at a ``minimal`` or ``low`` effort. Once set, a call that was cut makes
             the rest of the turn run without thinking.

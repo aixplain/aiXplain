@@ -36,7 +36,7 @@ Constructor parameters (all verified against the SDK):
 | `budget` | `Budget(None, None, None)` | Cost / duration / iteration caps. Always present; all-`None` means no enforcement. |
 | `context_overflow_strategy` | `None` | `"truncate"` (engine default) \| `"summarize"` — how the working context is trimmed. |
 | `effort_policy` | `None` | `EffortPolicy` or dict: reasoning effort per step, a router for messages that need no tool, a cap on tool calls per turn. |
-| `thinking_deadline_seconds` / `after_tool_thinking_deadline_seconds` | `None` | Longest silent thinking of one model call. Streamed runs only: no effect on `agent.run()` today. |
+| `thinking_deadline_seconds` / `after_tool_thinking_deadline_seconds` | `None` | Longest silent thinking of one model call. Past it the call is made again without thinking; the dropped call is still billed. |
 | `tool_result_max_chars` / `tool_result_max_chars_by_tool` | `None` | Most characters of a tool result the model reads (0 = no limit, else at least 64). |
 | `tool_overrides` | `None` | `{tool: {"name", "description", "parameters"}}` as the model sees the tool. |
 | `tool_result_trim` | `None` | `{tool: {"keep_fields", "max_items", "max_words"}}` for JSON results. |

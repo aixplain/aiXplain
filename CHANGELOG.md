@@ -16,8 +16,8 @@
 - One run, or a session, can override each but `skill_judge` through
   `execution_params`. `effort_policy=False`, `tool_result_trim=False` and a deadline
   of `0` turn a saved setting off for that run.
-- The two thinking deadlines act on streamed runs only, so they have no effect on
-  `agent.run()` today.
+- The two thinking deadlines act on `agent.run()` and on streamed runs. A call
+  dropped at a deadline is still billed by the provider but is not in the run's usage.
 - Needs a backend and an agent engine with these settings. An agent loaded from an
   older backend has them all as `None`.
 

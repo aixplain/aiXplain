@@ -177,7 +177,7 @@ agent = aix.Agent(
     tool_result_max_chars=20_000,
     tool_result_trim={"search": {"keep_fields": ["title", "url", "text"], "max_items": 5}},
     tool_overrides={"search": {"name": "web_search"}},
-    thinking_deadline_seconds=8,  # streamed runs only
+    thinking_deadline_seconds=8,  # then answer without more thinking
 )
 agent.save()
 
@@ -191,8 +191,9 @@ agent.run("Compare both reports.", execution_params={"effort_policy": False})
 A plain dict works in place of each class, in snake_case or camelCase. Set a field
 to `None` and save to clear it. A run's `effort_policy` is merged over the saved one
 field by field, and the settings keyed by tool are merged by tool.
-`thinking_deadline_seconds` and `after_tool_thinking_deadline_seconds` act on
-streamed runs only, so they change nothing in `agent.run()` today. A team's
+A model call dropped at `thinking_deadline_seconds` or
+`after_tool_thinking_deadline_seconds` is made again without thinking; the provider
+still bills the dropped call, which is not in the run's usage. A team's
 sub-agents use the settings saved on each of them.
 
 ### Build a multi-agent team
