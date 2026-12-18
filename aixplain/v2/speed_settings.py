@@ -54,10 +54,19 @@ class _Setting:
 
     @classmethod
     def _from_wire(cls: Type[S], value: Mapping) -> S:
-        """Decode a backend object without raising; unknown keys are kept for the next save."""
-        aliases = cls._aliases()
-        result = cls(**{aliases[key]: deepcopy(item) for key, item in value.items() if key in aliases})
-        unknown = {key: deepcopy(item) for key, item in value.items() if key not in aliases}
+        """Decode a backend object without raising; unknown keys are kept for the next save.
+
+        The snake_case field names are read too: ``Agent.from_dict`` also takes caller
+        dicts. When both spellings are present, the camelCase one wins.
+        """
+        names = {name: name for name in struct_fields(cls)}
+        names.update(cls._aliases())
+        fields: Dict[str, Any] = {}
+        for key, item in value.items():
+            if key in names and (key != names[key] or names[key] not in fields):
+                fields[names[key]] = deepcopy(item)
+        result = cls(**fields)
+        unknown = {key: deepcopy(item) for key, item in value.items() if key not in names}
         object.__setattr__(result, "_unknown", unknown)
         return result
 

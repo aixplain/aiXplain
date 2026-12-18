@@ -196,6 +196,23 @@ class TestLoad:
         assert again.effort_policy == agent.effort_policy
         assert _picked(_bound(again).build_save_payload()) == SAVED
 
+    def test_snake_case_field_names_inside_a_setting_are_read(self):
+        """``from_dict`` takes caller dicts too; their snake_case keys must not become unknown keys."""
+        agent = _fetched(**deepcopy(SNAKE), skill_judge=deepcopy(SKILL_JUDGE))
+        assert agent.effort_policy.direct_effort == "none"
+        assert agent.effort_policy.router.timeout_s == 1.5
+        assert agent.tool_result_trim["docs_search"].max_items == 5
+        assert agent.skill_judge.history_turns == 3
+        for setting in (
+            agent.effort_policy,
+            agent.effort_policy.router,
+            agent.tool_overrides["docs_search"],
+            agent.tool_result_trim["docs_search"],
+            agent.skill_judge,
+        ):
+            assert setting._unknown == {}
+        assert _picked(agent.build_save_payload()) == SAVED
+
     def test_an_older_backend_returns_none_of_them(self):
         agent = _fetched()
         for name in [*SNAKE, "skill_judge"]:
