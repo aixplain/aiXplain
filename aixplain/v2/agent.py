@@ -34,6 +34,22 @@ from .exceptions import (
 from .exceptions import create_operation_failed_error
 from .mixins import ToolableMixin
 from .plain_data import WireDict, WireValue, coerce_enum, coerce_struct, coerce_struct_list, struct_fields, wire_value
+from .speed_settings import (
+    RUN_WIRE_KEYS as _RUN_SPEED_KEYS,
+    WIRE_KEYS as _SPEED_KEYS,
+    EffortPolicy,
+    EffortPolicyDict,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
+    coerce_setting,
+    run_params_to_wire,
+    setting_from_wire,
+    setting_to_wire,
+)
 from ..utils.user_info_utils import build_run_metadata
 
 from .resource import (
@@ -289,6 +305,11 @@ def _role_field(*, save_key: str, default: Any = None) -> Any:
     )
 
 
+def _speed_field(name: str) -> Any:
+    """Dataclass field for one speed setting; ``to_dict`` / ``from_dict`` handle it by hand."""
+    return field(default=None, metadata=config(field_name=_SPEED_KEYS[name], exclude=lambda v: True))
+
+
 @dataclass(frozen=True)
 class _RoleSpec:
     """One row of role configuration shared by save / run / fetch.
@@ -338,7 +359,9 @@ class AgentRunParams(BaseRunParams):
         tasks: List of tasks for the agent
         prompt: Custom prompt override
         history: Conversation history
-        execution_params: Execution parameters (maxTokens, etc.). Passing
+        execution_params: Execution parameters (maxTokens, etc.), including the
+            agent's speed settings for this run (``effort_policy``,
+            ``tool_result_trim``, ...; see :class:`Agent`). Passing
             ``max_iterations`` here is deprecated; set ``agent.budget.max_iterations``
             instead. A deprecated value is folded into ``budget.max_iterations``
             (the agent's budget wins on conflict) and the standalone key is not
@@ -1161,7 +1184,62 @@ class Agent(
     DeleteResourceMixin[BaseDeleteParams, "Agent"],
     RunnableResourceMixin[AgentRunParams, AgentRunResult],
 ):
-    """Agent resource class."""
+    """Agent resource class.
+
+    An agent can be tuned for speed. These settings are saved with it, so every later
+    ``agent.run(...)`` uses them; ``None`` (the default) means not set::
+
+        agent = aix.Agent(
+            name="Research assistant",
+            description="Answers questions with a search tool.",
+            instructions="Search before you answer a factual question.",
+            tools=[search],
+            llm={"id": "<llm id>", "parameters": {"temperature": 0.3, "repetition_penalty": 1.15}},
+            max_tokens=4096,
+            effort_policy=EffortPolicy(
+                router=EffortRouter(backend="judge", threshold=0.15),
+                direct_effort="none",
+                tool_select_effort="medium",
+                after_tool_effort="low",
+                max_tool_calls_per_turn=2,
+                tool_select_note="Write one specific query.",
+            ),
+            thinking_deadline_seconds=8,
+        )
+        agent.save()
+        agent.run("Who won the last final?")
+
+        # One run only, in snake_case or camelCase:
+        agent.run("Hi", execution_params={"effort_policy": {"after_tool_effort": "none"}})
+
+    Attributes:
+        effort_policy: How much the model reasons at each step, and how many tools a turn
+            may call (:class:`~aixplain.v2.speed_settings.EffortPolicy` or a dict).
+        thinking_deadline_seconds: How long one model call may think before its first
+            word; past it the call is made again without thinking. The provider still
+            bills the dropped call, which is not in the run's usage.
+        after_tool_thinking_deadline_seconds: The same for a call that reads a tool's
+            result at a ``minimal`` or ``low`` effort. Once set, a call that was cut makes
+            the rest of the turn run without thinking.
+        tool_result_max_chars: Most characters of a tool result that the model reads.
+            0 means no limit; otherwise at least 64.
+        tool_result_max_chars_by_tool: The same for named tools: ``{tool: characters}``.
+        tool_overrides: The name, description and inputs the model sees of a tool:
+            ``{tool: {"name": ..., "description": ..., "parameters": [...]}}``.
+        tool_result_trim: What the model reads of a tool's JSON result:
+            ``{tool: {"keep_fields": [...], "max_items": ..., "max_words": ...}}``.
+        skill_judge: Tuning of the judge that loads the agent's ``activation: auto``
+            skills (:class:`~aixplain.v2.speed_settings.SkillJudge` or a dict). It cannot
+            be set for one run.
+
+    A run's value wins over the saved one. ``effort_policy`` is merged field by field
+    and the settings keyed by tool are merged by tool. For one run,
+    ``effort_policy=False``, ``tool_result_trim=False`` or a deadline of ``0`` turns the
+    saved setting off. Tool names used as keys are sent as written. A run, with or
+    without ``session=``, uses the settings saved on the platform and sends only the ones
+    passed in ``execution_params``: save after you change a field, or set one back to
+    ``None``, before you run the agent.
+    """
 
     RESOURCE_PATH = "v2/agents"
     POLL_URL_TEMPLATE = "sdk/agents/{execution_id}/result"
@@ -1286,6 +1364,18 @@ class Agent(
         default=None,
         metadata=config(field_name="contextOverflowStrategy", decoder=wire_value),
     )
+    # Speed settings (see speed_settings.py and the class docstring). ``None`` means
+    # not set. Dumped and decoded by hand in ``_agent_to_dict`` / ``_agent_from_dict``:
+    # tool names used as keys must not be converted, and keys a newer backend stored
+    # must survive a save.
+    effort_policy: Optional[Union[EffortPolicy, EffortPolicyDict]] = _speed_field("effort_policy")
+    thinking_deadline_seconds: Optional[float] = _speed_field("thinking_deadline_seconds")
+    after_tool_thinking_deadline_seconds: Optional[float] = _speed_field("after_tool_thinking_deadline_seconds")
+    tool_result_max_chars: Optional[int] = _speed_field("tool_result_max_chars")
+    tool_result_max_chars_by_tool: Optional[Dict[str, int]] = _speed_field("tool_result_max_chars_by_tool")
+    tool_overrides: Optional[Dict[str, Union[ToolOverride, ToolOverrideDict]]] = _speed_field("tool_overrides")
+    tool_result_trim: Optional[Dict[str, Union[ToolResultTrim, ToolResultTrimDict]]] = _speed_field("tool_result_trim")
+    skill_judge: Optional[Union[SkillJudge, SkillJudgeDict]] = _speed_field("skill_judge")
 
     def __post_init__(self) -> None:
         """Initialize agent after dataclass creation."""
@@ -1555,6 +1645,11 @@ class Agent(
                 super().__setattr__("graph_version", None)
         elif name == "strategy":
             value = StaticGraphStrategy.from_dict(value) if value is not None else None
+        elif name in _SPEED_KEYS:
+            value = coerce_setting(name, value)
+            if value is not None:
+                # Once set, clearing it has to be sent as null (see build_save_payload).
+                self.__dict__.setdefault("_speed_ever_configured", set()).add(name)
         elif name in _ENUM_FIELDS and value is not None and not isinstance(value, WireValue):
             # A backend-decoded string passes through, so a value this SDK predates cannot break reads.
             value = coerce_enum(value, _ENUM_FIELDS[name], label=name).value
@@ -1798,6 +1893,7 @@ class Agent(
         "max_time": "maxTime",
         "expected_output": "expectedOutput",
         "context_overflow_strategy": "contextOverflowStrategy",
+        **_RUN_SPEED_KEYS,
     }
 
     # snake_case → camelCase wire keys for the nested executionParams.budget object.
@@ -2221,6 +2317,10 @@ class Agent(
         # the generic save error, and before any child component is saved. Entries added in
         # place (``agent.builtin_tools.append(...)``) never passed through ``__setattr__``.
         _encode_builtin_tools(_normalize_builtin_tools(kwargs.get("builtin_tools", self.builtin_tools)))
+
+        # The speed settings too, for the same reasons.
+        for name in _SPEED_KEYS:
+            setting_to_wire(name, kwargs.get(name, getattr(self, name)))
 
         save_subcomponents = kwargs.pop("save_subcomponents", False)
 
@@ -2974,7 +3074,14 @@ class Agent(
 
     @staticmethod
     def _input_values_for_api(inputs: Any) -> Dict[str, Any]:
-        """Extract changed/non-null model input values into a plain dict."""
+        """Extract non-null model input values into a plain dict.
+
+        A value equal to the model's catalog default keeps the camelCase name, which the
+        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value that
+        differs from the default may alter how the agent runs. That includes a value set
+        explicitly to the default and one restored by ``inputs.reset()``: both are still
+        sent under the ignored name, so they have no effect.
+        """
         if inputs is None:
             return {}
 
@@ -2983,7 +3090,35 @@ class Agent(
         else:
             raw = {key: value for key, value in vars(inputs).items() if not key.startswith("_")}
 
-        return {Agent._snake_to_camel(key): value for key, value in raw.items() if value is not None}
+        names = {
+            key: Agent._snake_to_camel(key)
+            if Agent._is_catalog_default(inputs, key, value)
+            else Agent._model_input_wire_name(key)
+            for key, value in raw.items()
+        }
+        return {names[key]: value for key, value in raw.items() if value is not None}
+
+    @staticmethod
+    def _is_catalog_default(inputs: Any, key: str, value: Any) -> bool:
+        """Whether *value* is the default the model's catalog entry gave this input."""
+        from .actions import Inputs
+
+        spec = inputs.get(key) if isinstance(inputs, Inputs) else None
+        default = getattr(spec, "_default_value", None)
+        return default is not None and value == default
+
+    # The agent engine reads these three in snake_case only; a camelCase name is dropped there.
+    _SNAKE_CASE_MODEL_INPUTS: ClassVar[Dict[str, str]] = {
+        "topP": "top_p",
+        "topK": "top_k",
+        "maxTokens": "max_tokens",
+    }
+
+    @staticmethod
+    def _model_input_wire_name(name: str) -> str:
+        """The name an agent's model input is sent under: camelCase but for the ones the engine reads in snake_case."""
+        camel = Agent._snake_to_camel(name)
+        return Agent._SNAKE_CASE_MODEL_INPUTS.get(camel, camel)
 
     @staticmethod
     def _snake_to_camel(name: str) -> str:
@@ -3221,6 +3356,11 @@ class Agent(
             # old cap. Mirrors ``_files_ever_configured`` below.
             payload["budget"] = {}
 
+        # ``to_dict()`` carries the speed settings that are set. One that was set (or
+        # fetched) and is now None is sent as null: left out, the backend keeps it.
+        for name in getattr(self, "_speed_ever_configured", ()):
+            payload.setdefault(_SPEED_KEYS[name], None)
+
         # Convert {{var}} to {var} in instructions and description for backend compatibility (v1 format)
         # User writes: {{language}} → Backend receives: {language}
         if payload.get("instructions"):
@@ -3353,6 +3493,10 @@ class Agent(
         for key, attr in _ENUM_EXEC_PARAMS.items():
             if execution_params.get(key) is not None and not isinstance(execution_params[key], WireValue):
                 execution_params[key] = coerce_enum(execution_params[key], _ENUM_FIELDS[attr], label=attr).value
+        # Only the speed settings the caller passed for this run. The saved ones reach
+        # the engine with the agent; a run value wins over them, so copying this
+        # object's values here would undo a change saved elsewhere.
+        execution_params = run_params_to_wire(execution_params)
 
         # Set default values for execution_params if not provided.
         # No ``maxIterations`` default: the iteration cap now travels inside
@@ -3838,7 +3982,17 @@ def _agent_from_dict(cls, kvs: Any, *, infer_missing: bool = False) -> "Agent":
         # A non-graph agent may still report a strategy or graphVersion; neither applies without a graph.
         kvs = {key: value for key, value in kvs.items() if key not in ("strategy", "graphVersion")}
     kvs = _hydrate_builtin_tools(kvs)
-    return _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    speed: Dict[str, Any] = {}
+    if isinstance(kvs, dict):
+        for name, key in _SPEED_KEYS.items():
+            stored = kvs.get(key) if kvs.get(key) is not None else kvs.get(name)
+            if stored is not None:
+                speed[name] = setting_from_wire(name, stored)
+        kvs = {key: value for key, value in kvs.items() if key not in _SPEED_KEYS and key not in _SPEED_KEYS.values()}
+    agent = _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    for name, value in speed.items():
+        setattr(agent, name, value)
+    return agent
 
 
 Agent.from_dict = classmethod(_agent_from_dict)
@@ -3903,6 +4057,10 @@ def _agent_to_dict(self: Agent, encode_json: bool = False) -> Dict[str, Any]:
             result["graphVersion"] = self.graph_version
         if self.strategy is not None:
             result["strategy"] = self.strategy.to_dict(validate=False)
+    for name, key in _SPEED_KEYS.items():
+        value = setting_to_wire(name, getattr(self, name, None))
+        if value is not None:
+            result[key] = value
     return result
 
 
