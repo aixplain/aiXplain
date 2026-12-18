@@ -31,8 +31,9 @@
   `reset()`, is sent as before and still has no effect, so an agent you did not
   touch runs the same.
 - **Behaviour change.** A `top_p` or `top_k` set on an agent's model earlier, which
-  had no effect, applies from the next save of that agent, and the agent's answers
-  can change. Some providers refuse `temperature` and `top_p` together: a save or run
+  had no effect, now applies: on the next run of that object, which sends its
+  model's inputs, and on every run once the agent is saved again. The agent's
+  answers can change. Some providers refuse `temperature` and `top_p` together: a save or run
   that used to work can then fail. Check the model's inputs before you save an
   agent that has them.
 - `llm.inputs.max_tokens` still has no effect on `agent.run()`, which sends the
