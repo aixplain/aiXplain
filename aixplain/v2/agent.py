@@ -3076,9 +3076,11 @@ class Agent(
     def _input_values_for_api(inputs: Any) -> Dict[str, Any]:
         """Extract non-null model input values into a plain dict.
 
-        A value still at the model's catalog default keeps the camelCase name, which the
-        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value the
-        user changed may alter how the agent runs.
+        A value equal to the model's catalog default keeps the camelCase name, which the
+        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value that
+        differs from the default may alter how the agent runs. That includes a value set
+        explicitly to the default and one restored by ``inputs.reset()``: both are still
+        sent under the ignored name, so they have no effect.
         """
         if inputs is None:
             return {}

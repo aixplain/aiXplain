@@ -26,9 +26,15 @@
 
 - Set through a `Model` (`llm.inputs.top_p = 0.9`), these three were sent as `topP`,
   `topK` and `maxTokens`, names the agent engine does not read, so they had no
-  effect. A value you change is now sent in snake_case. A value equal to the model's
-  catalog default is sent as before, so an agent you did not touch runs the same.
-  To repair a saved agent, set the value on its model again and save.
+  effect. A value that differs from the model's catalog default is now sent in
+  snake_case. A value equal to the catalog default, set explicitly or restored by
+  `reset()`, is sent as before and still has no effect, so an agent you did not
+  touch runs the same.
+- **Behaviour change.** A `top_p` or `top_k` set on an agent's model earlier, which
+  had no effect, applies from the next save of that agent, and the agent's answers
+  can change. Some providers refuse `temperature` and `top_p` together: a save or run
+  that used to work can then fail. Check the model's inputs before you save an
+  agent that has them.
 - `llm.inputs.max_tokens` still has no effect on `agent.run()`, which sends the
   agent's own limit: set `agent.max_tokens` instead.
 

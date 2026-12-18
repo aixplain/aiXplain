@@ -407,3 +407,27 @@ class TestModelParameters:
         assert sent() == {"topP": 0.8, "topK": 40, "maxTokens": 200}
         llm.inputs["topP"] = 0.5
         assert sent() == {"top_p": 0.5, "topK": 40, "maxTokens": 200}
+
+    def test_a_value_equal_to_the_catalog_default_still_has_no_effect(self):
+        """Set explicitly or restored by ``reset()``, the catalog default keeps the ignored name."""
+        llm = Model.from_dict(
+            {
+                "id": ASSET_ID,
+                "name": "llm",
+                "params": [{"name": "top_p", "required": False, "dataType": "number", "defaultValues": [{"value": 1}]}],
+            }
+        )
+
+        def sent() -> dict:
+            agent = _bound(Agent(name="a", llm=llm))
+            return {item["name"]: item["value"] for item in agent.build_save_payload()["model"]["parameters"]}
+
+        llm.inputs["top_p"] = 1.0
+        assert sent() == {"topP": 1.0}
+        llm.inputs["top_p"] = 0.5
+        assert sent() == {"top_p": 0.5}
+        llm.inputs.reset("top_p")
+        assert sent() == {"topP": 1}
+        llm.inputs["top_p"] = 0.5
+        llm.inputs.reset()
+        assert sent() == {"topP": 1}
