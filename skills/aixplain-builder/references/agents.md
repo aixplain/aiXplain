@@ -400,7 +400,7 @@ print(agent.name, agent.status, agent.tools)
 | Multi-turn agent has no memory | You passed `session_id=` — it is silently dropped. Use `session=` with an `aix.Session`. |
 | `ValueError: session=… runs do not support legacy run kwargs` | Drop `tasks`/`prompt`/`inspectors`/`history`/`variables`, or run without a session. |
 | Answer cut short | Raise `agent.max_tokens` (default 2048), then `save()`. |
-| `model response was cut off because the maximum token limit was reached` | Different cause: the **LLM's** own cap. Set `llm.inputs.max_tokens`, re-assign `agent.llm`, then `save()`. |
+| `model response was cut off because the maximum token limit was reached` | The output cap was reached. Raise `agent.max_tokens`, then `save()`. `llm.inputs.max_tokens` has no effect on `agent.run()`. |
 | `model.Invalid id` on save | `llm` or `planner` got an asset *path* string. Pass `aix.Model.get(path)` or a model id. |
 | `… must be saved before saving the agent` (subagents) | Save the team with `team.save(save_subcomponents=True)`. |
 | Agent ignores a tool | Inspect `r.data.steps`; sharpen the tool's `name`/`description` and the agent's `instructions`. Keep total tool params low. |
