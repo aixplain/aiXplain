@@ -235,10 +235,15 @@ class TestRun:
         params = _fetched().build_run_payload(query="hi")["executionParams"]
         assert _picked(params) == {}
 
-    def test_the_agents_values_are_sent(self):
+    def test_the_saved_values_are_not_sent_again(self):
+        """The backend hands the engine the saved settings; a run sends only its own overrides.
+
+        Echoing the local object's values would put them over the saved ones, so an old
+        object would undo a change saved elsewhere and bring back a cleared setting.
+        """
         params = _fetched(**SAVED).build_run_payload(query="hi")["executionParams"]
-        # The engine reads the skill judge from the saved agent only.
-        assert _picked(params) == WIRE
+        assert _picked(params) == {}
+        assert not set(SNAKE) & set(params)
 
     @pytest.mark.parametrize("style", ["snake", "camel"])
     def test_one_run_can_override_each(self, style):
@@ -259,7 +264,8 @@ class TestRun:
         assert params["effortPolicy"] == {"afterToolEffort": "none"}
         assert params["thinkingDeadlineSeconds"] == 0
         assert params["toolResultTrim"] == {"docs_search": False}
-        assert params["toolResultMaxChars"] == 20000
+        # Not overridden, so not sent: the saved value applies.
+        assert "toolResultMaxChars" not in params
 
     def test_a_run_can_turn_a_setting_off(self):
         params = _fetched(**SAVED).build_run_payload(

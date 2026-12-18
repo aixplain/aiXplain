@@ -13,8 +13,9 @@
   `ToolResultTrim`, `SkillJudge`) or a plain dict in snake_case or camelCase. An
   unknown key raises a `ValidationError` (a `ValueError`) that names it. Tool names
   used as keys are sent as written.
-- One run, or a session, can override each but `skill_judge` through
-  `execution_params`. `effort_policy=False`, `tool_result_trim=False` and a deadline
+- A run uses the settings saved on the platform, not the values the local object
+  holds, so save before you run. One run, or a session, can override each but
+  `skill_judge` through `execution_params`, and sends only what it passes there. `effort_policy=False`, `tool_result_trim=False` and a deadline
   of `0` turn a saved setting off for that run.
 - The two thinking deadlines act on `agent.run()` and on streamed runs. A call
   dropped at a deadline is still billed by the provider but is not in the run's usage.

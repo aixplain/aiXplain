@@ -1235,9 +1235,10 @@ class Agent(
     A run's value wins over the saved one. ``effort_policy`` is merged field by field
     and the settings keyed by tool are merged by tool. For one run,
     ``effort_policy=False``, ``tool_result_trim=False`` or a deadline of ``0`` turns the
-    saved setting off. Tool names used as keys are sent as written. A run sends the
-    settings this object holds, over the saved ones: get an old object again before you
-    run it, and save after you set a field back to ``None``.
+    saved setting off. Tool names used as keys are sent as written. A run, with or
+    without ``session=``, uses the settings saved on the platform and sends only the ones
+    passed in ``execution_params``: save after you change a field, or set one back to
+    ``None``, before you run the agent.
     """
 
     RESOURCE_PATH = "v2/agents"
@@ -3490,11 +3491,10 @@ class Agent(
         for key, attr in _ENUM_EXEC_PARAMS.items():
             if execution_params.get(key) is not None and not isinstance(execution_params[key], WireValue):
                 execution_params[key] = coerce_enum(execution_params[key], _ENUM_FIELDS[attr], label=attr).value
+        # Only the speed settings the caller passed for this run. The saved ones reach
+        # the engine with the agent; a run value wins over them, so copying this
+        # object's values here would undo a change saved elsewhere.
         execution_params = run_params_to_wire(execution_params)
-        for name, key in _RUN_SPEED_KEYS.items():
-            value = setting_to_wire(name, getattr(self, name, None))
-            if value is not None and value != {}:
-                execution_params.setdefault(key, value)
 
         # Set default values for execution_params if not provided.
         # No ``maxIterations`` default: the iteration cap now travels inside

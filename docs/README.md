@@ -189,7 +189,8 @@ agent.run("Compare both reports.", execution_params={"effort_policy": False})
 ```
 
 A plain dict works in place of each class, in snake_case or camelCase. Set a field
-to `None` and save to clear it. A run's `effort_policy` is merged over the saved one
+to `None` and save to clear it. A run uses the settings saved on the platform, not the
+ones the local object holds, so save before you run. A run's `effort_policy` is merged over the saved one
 field by field, and the settings keyed by tool are merged by tool.
 A model call dropped at `thinking_deadline_seconds` or
 `after_tool_thinking_deadline_seconds` is made again without thinking; the provider
