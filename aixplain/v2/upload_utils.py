@@ -381,7 +381,7 @@ class FileUploader:
             url = PresignedUrlManager.get_perm_upload_url(self.backend_url)
             if tags is None:
                 tags = []
-            payload = PresignedUrlManager.build_perm_payload(content_type, file_path, tags, license)
+            payload = PresignedUrlManager.build_perm_payload(content_type, os.path.basename(file_path), tags, license)
 
         response_data = PresignedUrlManager.request_presigned_url(url, payload, self.api_key)
 
