@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 import warnings
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
@@ -54,6 +55,7 @@ from ..utils.user_info_utils import build_run_metadata
 
 from .resource import (
     _caller_stacklevel,
+    _caller_timeout_seconds,
     _deprecates_per_call_api_key,
     BaseResource,
     SearchResourceMixin,
@@ -3878,16 +3880,23 @@ class Agent(
         # The message POST is this path's submission, so ``run_retries`` re-sends
         # it on the same 429/5xx responses ``run()`` re-submits; a transport
         # error is never re-sent, since the message may have reached the backend.
-        user_msg = self._retry_submission(
-            lambda: session.add_message(
+        timeout = _caller_timeout_seconds(kwargs)
+        start = time.time()
+
+        def post_message() -> Any:
+            # Like ``_submit_with_retries``: no attempt starts once the caller's
+            # ``timeout`` is spent, so ``run_retries`` cannot multiply it (BUG-1462).
+            if timeout is not None and time.time() - start >= timeout:
+                raise TimeoutError(f"Operation timed out after {timeout} seconds")
+            return session.add_message(
                 role="user",
                 content=query,
                 attachments=attachments,
                 files=files,
                 tools=message_tools,
-            ),
-            kwargs,
-        )
+            )
+
+        user_msg = self._retry_submission(post_message, kwargs)
         if not user_msg.request_id:
             raise ValueError(
                 f"Backend did not return a requestId on the user message for "

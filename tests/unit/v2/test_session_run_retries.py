@@ -158,3 +158,35 @@ def test_transport_error_is_never_resent(setup, transport_error):
     assert len(_message_posts(request)) == 1
     sleep.assert_not_called()
     sync_poll.assert_not_called()
+
+
+def _fake_clock(sleep, step):
+    """Each retry wait advances a fake clock by ``step`` seconds."""
+    now = [1000.0]
+    sleep.side_effect = lambda *_: now.__setitem__(0, now[0] + step)
+    return patch("aixplain.v2.agent.time", Mock(time=lambda: now[0]), create=True)
+
+
+def test_retries_stop_once_the_caller_timeout_is_spent(setup):
+    """``run_retries`` cannot multiply ``timeout`` (same rule as ``run()``)."""
+    agent, session, request, sync_poll, sleep = setup
+    request.side_effect = [_err(503)] * 10
+
+    with _fake_clock(sleep, step=6.0):
+        with pytest.raises(TimeoutError):
+            agent.run("hi", session=session, timeout=10, run_retries=3, run_retry_wait=0)
+
+    # t=0 POST (503), wait -> t=6, POST (503), wait -> t=12: budget spent, no third POST.
+    assert len(_message_posts(request)) == 2
+    sync_poll.assert_not_called()
+
+
+def test_retries_within_the_caller_timeout_still_succeed(setup):
+    agent, session, request, sync_poll, sleep = setup
+    request.side_effect = [_err(503), _ok()]
+
+    with _fake_clock(sleep, step=1.0):
+        agent.run("hi", session=session, timeout=10, run_retries=3, run_retry_wait=0)
+
+    assert len(_message_posts(request)) == 2
+    sync_poll.assert_called_once()
