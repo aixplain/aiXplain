@@ -9,6 +9,7 @@ through sessions. There is no `via_session` flag and no id-only `session_id=`;
 threads are managed through `aix.Session` and passed here.
 """
 
+import warnings
 from unittest.mock import Mock, patch
 
 import pytest
@@ -405,14 +406,35 @@ class TestRunWithSessionMergesExecutionParams:
         assert sum(key in params for key in ("max_tokens", "maxTokens")) == 1
         assert existing.execution_config.to_api_dict()["executionParams"] == {"outputFormat": "json", "maxTokens": 500}
 
+    @pytest.mark.parametrize(
+        "stored_key, run_key",
+        [("max_iterations", "maxIterations"), ("maxIterations", "max_iterations")],
+        ids=["snake-stored-camel-run", "camel-stored-snake-run"],
+    )
+    def test_deprecated_max_iterations_spellings_collapse_to_one_key(self, stored_key, run_key):
+        """``max_iterations`` is not in the key map but is accepted in both spellings.
+
+        Both spellings must collapse into one key, or ``to_api_dict`` folds only
+        one of them into the budget and sends the other as a stray wire key.
+        """
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json", stored_key: 5}))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with pytest.warns(UserWarning, match="session 'sess_abc'"):
+                _saved_agent(ctx).run("hello", session="sess_abc", execution_params={run_key: 10})
+            payload = existing.execution_config.to_api_dict()
+
+        existing.save.assert_called_once()
+        assert payload == {"executionParams": {"outputFormat": "json", "budget": {"maxIterations": 10}}}
+
     def test_override_equal_to_stored_value_in_other_spelling_does_not_resave(self):
         ctx = _make_mock_context()
         existing = _session_with(ctx, ExecutionConfig(execution_params={"maxTokens": 64, "outputFormat": "json"}))
 
-        import warnings as _warnings
-
-        with _warnings.catch_warnings():
-            _warnings.simplefilter("error")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 64})
         existing.save.assert_not_called()
 

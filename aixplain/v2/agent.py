@@ -3768,10 +3768,13 @@ class Agent(
         # stored dict for the run's wholesale and drop every key the run did not
         # repeat (e.g. outputFormat / expectedOutput). Merge it key by key, the
         # run winning, with both spellings of a key collapsed to the wire one.
+        # The deprecated ``max_iterations`` is not in the map but is accepted in
+        # both spellings (``to_api_dict`` folds it into the budget), so add it.
+        key_map = {**EXECUTION_PARAMS_MAP, "max_iterations": "maxIterations"}
         stored_params = current.execution_params if current is not None else None
         if isinstance(stored_params, dict) and isinstance(provided.get("execution_params"), dict):
             provided["execution_params"] = {
-                EXECUTION_PARAMS_MAP.get(k, k): v
+                key_map.get(k, k): v
                 for params in (stored_params, provided["execution_params"])
                 for k, v in params.items()
             }
