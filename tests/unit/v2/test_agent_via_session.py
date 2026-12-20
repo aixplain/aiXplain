@@ -325,6 +325,164 @@ class TestRunWithSessionOverrides:
         assert existing.execution_config.budget == Budget(max_cost=1.0)
 
 
+def _session_with(ctx, execution_config, request_id="req_merge"):
+    existing = Mock(spec=Session)
+    existing.id = "sess_abc"
+    existing.context = ctx
+    existing.execution_config = execution_config
+    existing.save = Mock()
+    existing.add_message = Mock(return_value=_user_message(request_id=request_id))
+    ctx.Session = Mock()
+    ctx.Session.get = Mock(return_value=existing)
+    ctx.client.get.return_value = _success_result(session_id="sess_abc", request_id=request_id)
+    return existing
+
+
+def _saved_agent(ctx):
+    agent = _bound_agent(ctx)(id="agent_99", name="A")
+    agent._update_saved_state()
+    return agent
+
+
+class TestRunWithSessionMergesExecutionParams:
+    """A per-run ``execution_params`` override merges key by key into the session's.
+
+    It used to replace the stored dict wholesale, so a session set up for JSON
+    output lost its output format and expected output on the first run that
+    passed any execution param, for that run and every later message.
+    """
+
+    def test_partial_override_keeps_the_other_stored_params(self):
+        ctx = _make_mock_context()
+        stored = {"outputFormat": "json", "expectedOutput": '{"a":"str"}', "maxTokens": 64}
+        existing = _session_with(ctx, ExecutionConfig(execution_params=dict(stored)))
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {
+            "outputFormat": "json",
+            "expectedOutput": '{"a":"str"}',
+            "maxTokens": 500,
+        }
+
+    def test_backend_loaded_session_keeps_the_other_stored_params(self):
+        """Same, for a config decoded from a backend payload (``Session.get``)."""
+        ctx = _make_mock_context()
+        config = ExecutionConfig.from_dict(
+            {"executionParams": {"outputFormat": "json", "expectedOutput": '{"a":"str"}', "maxTokens": 64}}
+        )
+        existing = _session_with(ctx, config)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {
+            "outputFormat": "json",
+            "expectedOutput": '{"a":"str"}',
+            "maxTokens": 500,
+        }
+
+    @pytest.mark.parametrize(
+        "stored, override",
+        [
+            ({"max_tokens": 64, "output_format": "json"}, {"maxTokens": 500}),
+            ({"maxTokens": 64, "outputFormat": "json"}, {"max_tokens": 500}),
+        ],
+        ids=["snake-stored-camel-run", "camel-stored-snake-run"],
+    )
+    def test_mixed_spellings_collapse_to_one_key_and_the_run_wins(self, stored, override):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params=stored))
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params=override)
+
+        existing.save.assert_called_once()
+        params = existing.execution_config.execution_params
+        assert sum(key in params for key in ("max_tokens", "maxTokens")) == 1
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"outputFormat": "json", "maxTokens": 500}
+
+    def test_override_equal_to_stored_value_in_other_spelling_does_not_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"maxTokens": 64, "outputFormat": "json"}))
+
+        import warnings as _warnings
+
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("error")
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 64})
+        existing.save.assert_not_called()
+
+    def test_empty_override_does_not_wipe_or_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json"}))
+
+        _saved_agent(ctx).run("hello", session="sess_abc", execution_params={})
+
+        existing.save.assert_not_called()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"outputFormat": "json"}
+
+    def test_run_without_execution_params_does_not_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json"}))
+
+        _saved_agent(ctx).run("hello", session="sess_abc", execution_params=None)
+
+        existing.save.assert_not_called()
+
+    @pytest.mark.parametrize("stored_config", [None, ExecutionConfig(), ExecutionConfig(execution_params={})])
+    def test_without_stored_params_the_override_is_used_as_is(self, stored_config):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, stored_config)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"maxTokens": 500}
+
+    def test_other_session_fields_are_preserved(self):
+        from aixplain import Budget
+
+        ctx = _make_mock_context()
+        existing = _session_with(
+            ctx,
+            ExecutionConfig(
+                execution_params={"outputFormat": "json"},
+                criteria="be brief",
+                identifier="user-1",
+                budget=Budget(max_cost=5.0),
+            ),
+        )
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict() == {
+            "executionParams": {"outputFormat": "json", "maxTokens": 500, "budget": {"maxCost": 5.0}},
+            "criteria": "be brief",
+            "identifier": "user-1",
+        }
+
+    def test_explicit_none_value_overrides_like_a_direct_run(self):
+        """A key the run sets to ``None`` is sent as ``None`` on both paths."""
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json", "maxTokens": 64}))
+        agent = _saved_agent(ctx)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            agent.run("hello", session="sess_abc", execution_params={"max_tokens": None})
+
+        session_params = existing.execution_config.to_api_dict()["executionParams"]
+        direct_params = agent.build_run_payload(query="hello", execution_params={"max_tokens": None})["executionParams"]
+        assert session_params == {"outputFormat": "json", "maxTokens": None}
+        assert direct_params["maxTokens"] is None
+
+
 # ---------------------------------------------------------------------------
 # 4. Attachments / files / audio-as-prompt
 # ---------------------------------------------------------------------------
