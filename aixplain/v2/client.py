@@ -528,8 +528,10 @@ def create_retry_session(
 
     Only ``GET`` is retried (see :data:`RETRY_ALLOWED_METHODS`): POST is not
     idempotent here, so a transport-level retry of ``/execute`` submits — and
-    bills — the run again. Callers that want a run re-submitted on a transient
-    failure use the SDK-level ``run_retries`` parameter instead.
+    bills — the run again. Callers that want a run re-submitted use the
+    SDK-level ``run_retries`` parameter instead: it re-sends the submission only
+    on a 429 or 5xx response. Connection errors and timeouts are never re-sent,
+    because the request may already have reached the backend.
 
     Args:
         total (int, optional): Total number of retries allowed. Defaults to 5.

@@ -3875,12 +3875,18 @@ class Agent(
         # override for this run, matching the single-shot run path.
         message_tools = self._build_tool_overrides() or None
 
-        user_msg = session.add_message(
-            role="user",
-            content=query,
-            attachments=attachments,
-            files=files,
-            tools=message_tools,
+        # The message POST is this path's submission, so ``run_retries`` re-sends
+        # it on the same 429/5xx responses ``run()`` re-submits; a transport
+        # error is never re-sent, since the message may have reached the backend.
+        user_msg = self._retry_submission(
+            lambda: session.add_message(
+                role="user",
+                content=query,
+                attachments=attachments,
+                files=files,
+                tools=message_tools,
+            ),
+            kwargs,
         )
         if not user_msg.request_id:
             raise ValueError(
