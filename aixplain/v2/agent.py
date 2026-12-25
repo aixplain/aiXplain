@@ -76,7 +76,7 @@ from .resource import (
 
 if TYPE_CHECKING:
     from .core import Aixplain
-    from .session import ExecutionConfig, Session
+    from .session import ExecutionConfig, Session, SessionMessage
 
 
 logger = logging.getLogger(__name__)
@@ -2185,6 +2185,9 @@ class Agent(
         Args:
             *args: Positional arguments (first arg is treated as query)
             query: The query to run
+            session: Run within a conversation thread, as in :meth:`run`: a
+                :class:`~aixplain.v2.session.Session` or a session id. The user
+                message is posted and the run it starts is not awaited.
             **kwargs: Additional run parameters declared on
                 :class:`AgentRunParams` (for example ``identifier``, the
                 end-user identity). Unrecognised keys emit a ``UserWarning``:
@@ -2205,6 +2208,9 @@ class Agent(
 
                 r = agent.run_async("hi")
                 agent.sync_poll(r.url, progress_format="status")
+
+            The poll does not know the budget of a ``session``. If the session
+            allows long runs, pass ``timeout=`` to ``sync_poll``.
         """
         if len(args) > 0:
             kwargs["query"] = args[0]
@@ -2212,17 +2218,27 @@ class Agent(
 
         self._warn_unrecognised_run_kwargs(kwargs)
 
-        if kwargs.pop("session", None) is not None:
-            raise NotImplementedError(
-                "session=… runs are sync-only for now; use agent.run(...) or "
-                "session.add_message() + session.messages() directly."
-            )
+        session = kwargs.pop("session", None)
 
         if kwargs.get("progress_format") is not None:
             logger.warning(
                 "run_async() ignores progress_format: it returns once the run is submitted, so there is "
                 "nothing to display. Pass it to the poll instead: sync_poll(result.url, progress_format=...)."
             )
+
+        if session is not None:
+            early_result, session, user_msg = self._submit_session_message(session, kwargs)
+            if early_result is not None:
+                return early_result
+            result = AgentRunResult(
+                status=ResponseStatus.IN_PROGRESS.value,
+                completed=False,
+                url=self._resolve_poll_url(user_msg.request_id),
+                session_id=session.id,
+                request_id=user_msg.request_id,
+            )
+            result._context = self.context
+            return result
 
         return super().run_async(**kwargs)
 
@@ -4032,29 +4048,24 @@ class Agent(
             return self.context.Session.get(session)
         raise TypeError(f"session must be a Session instance or a session id string, got {type(session).__name__}")
 
-    def _run_with_session(self, session: Any, **kwargs: Any) -> AgentRunResult:
-        """Run the agent within a session, awaiting the triggered run.
+    def _submit_session_message(
+        self, session: Any, kwargs: Dict[str, Any]
+    ) -> Tuple[Optional[AgentRunResult], Optional["Session"], Optional["SessionMessage"]]:
+        """Post the user message that starts a session run, without awaiting the run.
 
-        Flow:
-        1. Resolve ``session`` (a Session object or id) to a bound Session and
-           merge any per-run execution overrides onto its ``executionConfig``.
-        2. POST a ``role="user"`` message via ``session.add_message`` — this
-           triggers the agent run on the backend with the session's
-           ``executionConfig``. Any ``attachments`` / ``files`` passed to
-           ``run`` are forwarded onto the user message so the agent receives
-           them (uploaded and attached by ``add_message``).
-        3. Pull the agent run's ``requestId`` off the user message and hand it to
-           ``self.sync_poll`` (the ``/sdk/agents/{request_id}/result`` endpoint),
-           which returns a fully populated ``AgentRunResult`` including
-           ``data.steps``, ``execution_stats``, ``used_credits``, and ``run_time``.
+        The same ``before_run`` guard as the direct path runs first (after cheap
+        argument validation): it validates dependencies, auto-saves a modified
+        draft, and refuses an onboarded agent with unsaved edits, so no session
+        message is posted for a stale configuration.
 
-        We don't poll session messages for the assistant reply — the run result
-        endpoint is fully populated for the run the user message triggered.
+        Args:
+            session: The ``Session`` or session id given by the caller.
+            kwargs: The run kwargs, without ``session``.
 
-        Before step 1, the same ``before_run`` guard as the direct path runs
-        (after cheap argument validation): it validates dependencies, auto-saves
-        a modified draft, and refuses an onboarded agent with unsaved edits, so
-        no session message is posted for a stale configuration.
+        Returns:
+            ``(early_result, None, None)`` when ``before_run`` returned a result,
+            else ``(None, session, user_message)``. The message always has a
+            ``request_id``.
         """
         offending = [k for k in self._LEGACY_ONLY_RUN_KWARGS if kwargs.get(k) is not None]
         if offending:
@@ -4077,7 +4088,7 @@ class Agent(
         # read or mutate kwargs, so query/attachments/overrides stay available.
         early_result = self.before_run(**kwargs)
         if early_result is not None:
-            return early_result
+            return early_result, None, None
 
         session = self._resolve_session(session)
         self._apply_run_overrides_to_session(session, kwargs)
@@ -4112,6 +4123,33 @@ class Agent(
                 f"Backend did not return a requestId on the user message for "
                 f"session '{session.id}'; cannot poll the agent run result."
             )
+        return None, session, user_msg
+
+    def _run_with_session(self, session: Any, **kwargs: Any) -> AgentRunResult:
+        """Run the agent within a session, awaiting the triggered run.
+
+        Flow:
+        1. Resolve ``session`` (a Session object or id) to a bound Session and
+           merge any per-run execution overrides onto its ``executionConfig``.
+        2. POST a ``role="user"`` message via ``session.add_message`` — this
+           triggers the agent run on the backend with the session's
+           ``executionConfig``. Any ``attachments`` / ``files`` passed to
+           ``run`` are forwarded onto the user message so the agent receives
+           them (uploaded and attached by ``add_message``).
+        3. Pull the agent run's ``requestId`` off the user message and hand it to
+           ``self.sync_poll`` (the ``/sdk/agents/{request_id}/result`` endpoint),
+           which returns a fully populated ``AgentRunResult`` including
+           ``data.steps``, ``execution_stats``, ``used_credits``, and ``run_time``.
+
+        We don't poll session messages for the assistant reply — the run result
+        endpoint is fully populated for the run the user message triggered.
+
+        Steps 1 and 2 are in :meth:`_submit_session_message`, which ``run_async``
+        shares.
+        """
+        early_result, session, user_msg = self._submit_session_message(session, kwargs)
+        if early_result is not None:
+            return early_result
 
         # Same progress-display ownership as the direct path: sync_poll calls
         # self.on_poll(...) on every iteration, which forwards to the tracker.

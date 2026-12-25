@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added: `run_async(session=...)`
+
+`agent.run_async(query, session=...)` posts the message to the session and returns at
+once, with `url`, `session_id` and `request_id` on the result. It used to raise
+`NotImplementedError`. Wait for the answer with `agent.sync_poll(result.url)`. The rules
+of `run(session=...)` apply. The poll does not know the session's budget, so pass
+`timeout=` to it when the session allows long runs.
+
 ### Fixed: large uploads failing after 10 seconds on slow connections
 
 The S3 PUT behind `FileUploader`, agent attachments and `File.save()` was held to the

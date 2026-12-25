@@ -175,7 +175,7 @@ Message management: `session.messages()`, `add_message(role, content, attachment
 
 - These run kwargs raise `ValueError` when combined with `session=`: `tasks`, `prompt`, `inspectors`, `history`, `variables`.
 - `query` must be a plain string, and a query or `attachments` is required.
-- `run_async(session=...)` raises `NotImplementedError` — session runs are sync-only.
+- `run_async(session=...)` posts the message and returns at once; wait with `agent.sync_poll(result.url)`. The poll does not know the session's budget, so pass `timeout=` for long runs.
 - Per-run overrides (`execution_params`, `criteria`, `evolve`, `identifier`, `run_response_generation`) alongside `session=` warn and **mutate and re-save the session's `executionConfig`**, affecting every later message on that session. The agent's own `budget` is seeded in the same way — it fills only the caps the session leaves unset — so a plain session run on a budgeted agent can emit that `UserWarning` and rewrite the session even when you passed no overrides at all. Expected; no action needed.
 
 For durable cross-session / cross-agent memory, use the Shared Memory tool — see `references/knowledge-memory.md`.
