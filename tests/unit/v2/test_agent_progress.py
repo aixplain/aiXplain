@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from aixplain import Agent, ProgressFormat
 from aixplain import AgentProgressTracker
 
@@ -235,3 +237,112 @@ class TestStatusFormat:
         tracker.finish(_response([_step("s1")], status="FAILED"))
 
         assert "Agent failed with status: FAILED" in capsys.readouterr().out
+
+
+class TestBackendStepTextCannotDriveTheTerminal:
+    """Step text from the backend and its tools is printed with control characters escaped (BUG-2555).
+
+    An OSC 52 sequence writes the terminal's clipboard, ``ESC[2K`` erases a line
+    and a bare CR rewinds it; printed raw, any of them lets a tool's output
+    rewrite what the user sees.
+    """
+
+    OSC52 = "\x1b]52;c;ZWNobyBwd25lZA==\x07"
+    ERASE = "\x1b[2K\rall good"
+    CONTROL_BYTES = {chr(code) for code in (*range(0x00, 0x09), *range(0x0B, 0x20), *range(0x7F, 0xA0))}
+
+    @staticmethod
+    def _run(verbosity, step, fmt=ProgressFormat.LOGS, truncate=True):
+        tracker = AgentProgressTracker(poll_func=lambda _: None, force_display=False)
+        tracker.start(format=fmt, verbosity=verbosity, truncate=truncate)
+        tracker.update(SimpleNamespace(to_dict=lambda: {"data": {"steps": [step]}}))
+        tracker.stop()
+        return tracker
+
+    @staticmethod
+    def _step(**fields):
+        step = {
+            "step_id": "s1",
+            "status": "completed",
+            "agent": {"name": "Researcher"},
+            "unit": {"name": "Search", "type": "tool"},
+        }
+        step.update(fields)
+        return step
+
+    def _assert_clean(self, out):
+        leaked = sorted({hex(ord(ch)) for ch in out if ch in self.CONTROL_BYTES and ch != "\r"})
+        assert not leaked, f"control characters reached the terminal: {leaked}"
+
+    @pytest.mark.parametrize("field", ["output", "thought", "error"])
+    @pytest.mark.parametrize("payload", [OSC52, ERASE])
+    def test_logs_verbosity_3_prints_no_escape_byte(self, capsys, field, payload):
+        self._run(3, self._step(**{field: f"before {payload} after"}))
+        out = capsys.readouterr().out
+        assert "\x1b" not in out
+        assert "\\x1b" in out
+        self._assert_clean(out)
+
+    @pytest.mark.parametrize("field", ["task", "action", "thought"])
+    def test_logs_verbosity_2_fields_are_escaped(self, capsys, field):
+        self._run(2, self._step(**{field: f"x {self.OSC52} y"}))
+        out = capsys.readouterr().out
+        assert "\x1b" not in out and "\x07" not in out
+        assert "\\x1b]52;c;" in out
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"input": f"plain {ERASE}"},
+            {"input": '{"q": "' + OSC52 + '"}'},
+            {"output": "{not json " + OSC52},
+            {"output": "line one\r\x1b[1A\x1b[2Kforged line", "status": "completed"},
+            {"error": {"code": "E1", "message": OSC52}},
+            {"error_message": "\x9b2K C1 CSI"},
+        ],
+    )
+    def test_logs_verbosity_3_input_output_error_forms(self, capsys, data):
+        self._run(3, self._step(**data))
+        out = capsys.readouterr().out
+        self._assert_clean(out)
+        assert "\x1b" not in out and "\x9b" not in out
+
+    def test_carriage_return_in_output_is_escaped_not_a_rewind(self, capsys):
+        # Untruncated, so word wrapping does not fold the CR into a space.
+        self._run(3, self._step(output="real\rfake"), truncate=False)
+        out = capsys.readouterr().out
+        assert "real\\x0dfake" in out
+
+    def test_step_line_names_are_escaped(self, capsys):
+        step = self._step(
+            agent={"name": f"Agent{self.OSC52}"},
+            unit={"name": f"Tool{self.ERASE}", "type": "tool", "function": "\x1b]0;title\x07"},
+            execution_id="\x1b[2J",
+        )
+        self._run(1, step)
+        out = capsys.readouterr().out
+        assert "\x1b" not in out
+        assert "Agent\\x1b]52;c;" in out
+
+    def test_status_format_line_is_escaped(self, capsys):
+        tracker = self._run(3, self._step(), fmt=ProgressFormat.STATUS)
+        capsys.readouterr()
+        step = self._step(task=self.OSC52, action=self.OSC52, output=self.ERASE)
+        tracker._refresh_status_display(
+            tracker._parse_steps(SimpleNamespace(to_dict=lambda: {"data": {"steps": [step]}}))
+        )
+        out = capsys.readouterr().out
+        # The tracker's own leading "\r" repaint stays; nothing from the step survives raw.
+        assert "\x1b" not in out
+        assert out.count("\r") == 1
+        assert "\\x1b]52;c;" in out
+
+    def test_newlines_and_tabs_are_kept(self, capsys):
+        self._run(3, self._step(output="first line\nsecond\tcolumn"), truncate=False)
+        out = capsys.readouterr().out
+        assert "first line" in out and "second\tcolumn" in out
+        assert "\\x0a" not in out and "\\x09" not in out
+
+    def test_plain_text_is_unchanged(self, capsys):
+        self._run(3, self._step(output="Here are 3 results ✓ — café"))
+        assert "Here are 3 results ✓ — café" in capsys.readouterr().out

@@ -55,6 +55,10 @@ from .resource import (
 
 logger = logging.getLogger(__name__)
 
+#: Fields ``File(**metadata)`` never sets from keyword metadata: ``source`` is
+#: its own parameter, and the rest steer where and how requests go.
+_UNSETTABLE_FIELDS = frozenset({"source", "context", "RESOURCE_PATH"})
+
 
 class FileSearchParams(BaseSearchParams):
     """Search parameters for File assets.
@@ -166,8 +170,15 @@ class File(
             "createdAt": "created_at",
             "updatedAt": "updated_at",
         }
+        public_fields = {item.name for item in fields(type(self))} - _UNSETTABLE_FIELDS
         for key, value in kwargs.items():
-            setattr(self, aliases.get(key, key), value)
+            attr = aliases.get(key, key)
+            # Backend metadata may add informational keys, but never the upload
+            # source, the endpoint, the client context, private state, or
+            # anything else the class defines (constants, methods, properties).
+            if attr.startswith("_") or (attr not in public_fields and hasattr(type(self), attr)):
+                continue
+            setattr(self, attr, value)
         self.file_type = self._coerce_file_type(getattr(self, "file_type", FileType.FILE))
         self.privacy = self._coerce_privacy(getattr(self, "privacy", Privacy.PRIVATE))
         self.children = [
@@ -229,6 +240,8 @@ class File(
         if not data.get("path"):
             data["path"] = asset_info.get("instanceId") or asset_info.get("assetPath")
         data.setdefault("fileType", "file")
+        # ``source`` is a local path or URL the caller chose; a backend record never sets it.
+        data.pop("source", None)
         obj = cls(**data)
         obj.context = cls.context
         obj.is_temp = False
