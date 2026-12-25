@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Fixed: large uploads failing after 10 seconds on slow connections
+
+The S3 PUT behind `FileUploader`, agent attachments and `File.save()` was held to the
+10-second connect timeout for the whole body, regardless of the 300-second read
+timeout: urllib3 keeps the socket at the connect timeout while it sends the request,
+and the file was sent as one block. Uploads now stream the file and use an upload
+timeout of at least 120 seconds per block (`AIXPLAIN_HTTP_UPLOAD_TIMEOUT`), so only a
+stalled transfer times out. An empty file is sent as an empty body with
+`Content-Length: 0`, since a streamed empty file would go out chunked, which a
+presigned S3 PUT rejects. A client timeout in any shape `requests` accepts still works for
+uploads: a pair with a `None` slot keeps it, and a `urllib3` `Timeout` or other shape is
+passed through unchanged. `nan`, `inf` and other non-finite values of the
+`AIXPLAIN_HTTP_*_TIMEOUT` variables are ignored with a warning, like non-numeric ones.
+
+### Changed: the Debugger's default agent id, an override, and a clearer error
+
+`aix.Debugger()` and `result.debug()` looked up agent `696fdccad63e898317c097a0`,
+which does not exist on the test or production backends and points at a retired
+tool on dev. The default is now `6a83989b20d5ce8082cdc775` (aiXplain Debugger Agent
+c3), which exists on dev only: until a debugger is deployed on production (ENG-3651),
+`result.debug()` still fails there unless `AIXPLAIN_DEBUGGER_AGENT_ID` names one.
+That variable overrides the default for a backend that deploys the debugger under
+another id. A missing debugger agent now raises a `ResourceError` naming the id, the
+backend and that variable; it used to raise `APIError: Not Found`, so code catching
+`APIError` there must catch `ResourceError` instead.
+
 ### Added: per-tool `timeout` for agent tool calls
 
 Set `timeout` (seconds) on a `Model`, `Tool` or `Integration` before attaching it
