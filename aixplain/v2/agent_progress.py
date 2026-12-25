@@ -14,6 +14,7 @@ Both modes use carriage return (\r) for in-place line updates.
 import json
 import logging
 import os
+import re
 import sys
 import time
 import threading
@@ -54,6 +55,17 @@ def _stdout_is_tty() -> bool:
         return bool(stream is not None and stream.isatty())
     except (AttributeError, ValueError):
         return False
+
+
+# C0 controls except newline and tab, DEL, and C1 controls. Step text comes from
+# the backend and its tools; printed raw, an escape sequence in it could rewrite
+# the terminal (erase lines, set the clipboard through OSC 52, retitle the window).
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _clean(text: str) -> str:
+    r"""Replace terminal control characters in *text* with a visible ``\xNN`` escape."""
+    return _CONTROL_CHARS.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
 
 
 def _step_error_text(step: Dict) -> Optional[str]:
@@ -324,6 +336,20 @@ class AgentProgressTracker:
         self._spinner_frames[step_id] = (frame_index + 1) % len(self.SPINNER_FRAMES)
         return self.SPINNER_FRAMES[frame_index]
 
+    @staticmethod
+    def _payload_steps(payload: Any) -> Optional[List[Dict]]:
+        """Prefer populated data steps, falling back to live progress when data is empty."""
+        if not isinstance(payload, dict):
+            return None
+        found = None
+        for key in ("data", "progress"):
+            section = payload.get(key)
+            if isinstance(section, dict) and isinstance(section.get("steps"), list):
+                found = section["steps"]
+                if found:
+                    return found
+        return found
+
     def _parse_steps(self, response: Any) -> List[Dict]:
         """Extract and normalize steps from poll response.
 
@@ -338,12 +364,9 @@ class AgentProgressTracker:
         # without a full recursive serialization of the response on every
         # poll (BUG-949). ``_normalize_steps`` copies each step, so aliasing
         # the raw payload here is safe.
-        raw_data = getattr(response, "_raw_data", None)
-        if isinstance(raw_data, dict):
-            data = raw_data.get("data")
-            if isinstance(data, dict) and isinstance(data.get("steps"), list):
-                steps = data["steps"]
-                return self._normalize_steps(steps, parent_id=None) if steps else []
+        steps = self._payload_steps(getattr(response, "_raw_data", None))
+        if steps is not None:
+            return self._normalize_steps(steps, parent_id=None)
 
         raw = {}
         if hasattr(response, "to_dict"):
@@ -354,18 +377,9 @@ class AgentProgressTracker:
         if not raw and hasattr(response, "_raw_data"):
             raw = response._raw_data or {}
 
-        # Try multiple known locations for steps
-        steps = None
-        try:
-            steps = raw.get("_raw_data", {}).get("data", {}).get("steps")
-        except Exception:
-            pass
-
+        steps = self._payload_steps(raw.get("_raw_data"))
         if steps is None:
-            try:
-                steps = raw.get("data", {}).get("steps")
-            except Exception:
-                pass
+            steps = self._payload_steps(raw)
 
         if steps is None and hasattr(response, "steps"):
             steps = response.steps
@@ -583,7 +597,7 @@ class AgentProgressTracker:
     def _get_label(self, step: Dict, field_type: str, step_idx: int) -> str:
         """Determine semantic label based on step context."""
         unit = step.get("unit") or {}
-        unit_type = unit.get("type", "").lower() if isinstance(unit, dict) else ""
+        unit_type = (unit.get("type") or "").lower() if isinstance(unit, dict) else ""
 
         agent_field = step.get("agent") or step.get("agent_name") or ""
         if isinstance(agent_field, dict):
@@ -650,7 +664,7 @@ class AgentProgressTracker:
         unit = step.get("unit") or {}
         if isinstance(unit, dict):
             unit_name = unit.get("name") or unit.get("id") or step.get("action") or "Unknown"
-            unit_type = unit.get("type", "").lower()
+            unit_type = (unit.get("type") or "").lower()
         else:
             unit_name = step.get("action") or str(unit)
             unit_type = ""
@@ -658,6 +672,14 @@ class AgentProgressTracker:
         target = _delegation_target(step) if _is_delegation(step) else None
         if target:
             unit_name = f"{unit_name} → {target}"
+
+        if isinstance(unit, dict):
+            function = unit.get("function")
+            function_type = unit.get("function_type", unit.get("functionType"))
+            if function and function != unit_name:
+                unit_name = function if unit_name == "Unknown" else f"{unit_name} · {function}"
+            if function_type:
+                unit_name = f"{unit_name} ({function_type})"
 
         if unit_type == "tool":
             agent_action_part = f"{agent_name} ⚒ {unit_name}"
@@ -685,7 +707,7 @@ class AgentProgressTracker:
                 step_line += f" · {token_text}"
 
         step_line += f" · {agent_action_part}"
-        return step_line
+        return _clean(step_line)
 
     def _display_refresh_loop(self, stop_event: threading.Event) -> None:
         """Background thread that refreshes display for smooth spinner animation.
@@ -755,6 +777,7 @@ class AgentProgressTracker:
                     output_str = output_str[:47] + "..."
                 status_line += f" · → {output_str}"
 
+        status_line = _clean(status_line)
         current_len = len(status_line)
         if self._status_lines_count > 0 and current_len < self._status_lines_count:
             status_line += " " * (self._status_lines_count - current_len)
@@ -798,7 +821,7 @@ class AgentProgressTracker:
     def _print_line(self, line: str) -> None:
         """Print a finished line above the live spinner line."""
         self._end_live_line()
-        print(line)
+        print(_clean(line))
 
     def _print_step_details(self, step: Dict, idx: int, label: Optional[str] = None, depth: int = 0) -> None:
         """Print step details for logs mode (verbosity 2+)."""
@@ -807,11 +830,11 @@ class AgentProgressTracker:
         if self._verbosity >= 2:
             task = step.get("task")
             if task:
-                print(f"{indent}➤ {task}")
+                print(_clean(f"{indent}➤ {task}"))
 
             action = step.get("action")
             if action and action != "None":
-                print(f"{indent}⚡ {action}")
+                print(_clean(f"{indent}⚡ {action}"))
 
             thought = step.get("thought") or step.get("reason") or ""
             if thought:
@@ -826,7 +849,7 @@ class AgentProgressTracker:
                 else:
                     thought_formatted = self._format_multiline(thought, width=70)
                     thought_text = thought_formatted[2:] if thought_formatted.startswith("│ ") else thought_formatted
-                    print(f"{indent}∷ {thought_text}")
+                    print(_clean(f"{indent}∷ {thought_text}"))
                     self._printed_thoughts[number] = thought
 
         if self._verbosity >= 3:
@@ -836,9 +859,9 @@ class AgentProgressTracker:
                 input_data = step.get("input")
                 print(f"{indent}← {input_label}")
                 if isinstance(input_data, dict) or (isinstance(input_data, str) and input_data.strip().startswith("{")):
-                    print(f"{indent}  {self._format_json(input_data)}")
+                    print(_clean(f"{indent}  {self._format_json(input_data)}"))
                 else:
-                    print(f"{indent}  {self._format_multiline(str(input_data))}")
+                    print(_clean(f"{indent}  {self._format_multiline(str(input_data))}"))
             self._print_step_output(step, idx, indent)
 
     def _print_step_output(self, step: Dict, idx: int, indent: str) -> None:
@@ -846,7 +869,7 @@ class AgentProgressTracker:
         error = _step_error_text(step)
         if error:
             print(f"{indent}→ Error ✗")
-            print(f"{indent}  {self._format_multiline(str(error))}")
+            print(_clean(f"{indent}  {self._format_multiline(str(error))}"))
         elif step.get("output"):
             output_label = self._get_label(step, "output", idx)
             output_data = step.get("output")
@@ -863,13 +886,13 @@ class AgentProgressTracker:
                 formatted_plan = self._format_mentalist_plan(output_data)
 
             if formatted_plan:
-                print(f"{indent}  {formatted_plan}")
+                print(_clean(f"{indent}  {formatted_plan}"))
             elif isinstance(output_data, dict) or (
                 isinstance(output_data, str) and output_data.strip().startswith("{")
             ):
-                print(f"{indent}  {self._format_json(output_data)}")
+                print(_clean(f"{indent}  {self._format_json(output_data)}"))
             else:
-                print(f"{indent}  {self._format_multiline(str(output_data))}")
+                print(_clean(f"{indent}  {self._format_multiline(str(output_data))}"))
 
     def _print_token_usage(self, step: Dict) -> None:
         """Print token usage for a step if available."""

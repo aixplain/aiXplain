@@ -128,6 +128,11 @@ promote the enum to *input* here and add its alias.
 | `Condition` | `ConditionDict` | `Edge.condition` |
 | `Edge` | `EdgeDict` | `Graph.edges[*]` |
 | `Graph` | `GraphDict` | `agent.graph`; `nodes` is a list or the wire map of id to node dict |
+| `EffortPolicy` | `EffortPolicyDict` | `agent.effort_policy`, `execution_params["effort_policy"]` (`False` turns it off for one run). camelCase keys are accepted too, here and in the four below; keys a newer backend stored are kept and sent back |
+| `EffortRouter` | `EffortRouterDict` | `EffortPolicy.router`, which also takes `True` for the engine's defaults |
+| `SkillJudge` | `SkillJudgeDict` | `agent.skill_judge` |
+| `ToolOverride` | `ToolOverrideDict` | `agent.tool_overrides[tool]`, `execution_params["tool_overrides"]` |
+| `ToolResultTrim` | `ToolResultTrimDict` | `agent.tool_result_trim[tool]`, `execution_params["tool_result_trim"]` (`False` turns a rule off for one run) |
 | `ExecutionConfig` | `ExecutionConfigDict` | `aix.Session(execution_config=...)` |
 | `RetryPolicy` | `RetryPolicyDict` | `Node.retry_policy` |
 | `StaticGraphStrategy` | `StaticGraphStrategyDict` | `agent.strategy`; `type` is also accepted and must be `static_graph` |

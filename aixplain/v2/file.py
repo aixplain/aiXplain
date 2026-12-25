@@ -28,7 +28,7 @@ from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from typing_extensions import NotRequired
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import ParseResult, quote, unquote, urlparse
 
 import requests
 from dataclasses_json import config, dataclass_json
@@ -54,6 +54,10 @@ from .resource import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Fields ``File(**metadata)`` never sets from keyword metadata: ``source`` is
+#: its own parameter, and the rest steer where and how requests go.
+_UNSETTABLE_FIELDS = frozenset({"source", "context", "RESOURCE_PATH"})
 
 
 class FileSearchParams(BaseSearchParams):
@@ -166,8 +170,15 @@ class File(
             "createdAt": "created_at",
             "updatedAt": "updated_at",
         }
+        public_fields = {item.name for item in fields(type(self))} - _UNSETTABLE_FIELDS
         for key, value in kwargs.items():
-            setattr(self, aliases.get(key, key), value)
+            attr = aliases.get(key, key)
+            # Backend metadata may add informational keys, but never the upload
+            # source, the endpoint, the client context, private state, or
+            # anything else the class defines (constants, methods, properties).
+            if attr.startswith("_") or (attr not in public_fields and hasattr(type(self), attr)):
+                continue
+            setattr(self, attr, value)
         self.file_type = self._coerce_file_type(getattr(self, "file_type", FileType.FILE))
         self.privacy = self._coerce_privacy(getattr(self, "privacy", Privacy.PRIVATE))
         self.children = [
@@ -196,10 +207,8 @@ class File(
         return coerce_enum(value or Privacy.PRIVATE.value, Privacy, label="privacy")
 
     def _validate_and_infer_source(self, explicit_name: Optional[str]) -> None:
-        parsed = urlparse(self.source or "")
-        if parsed.scheme:
-            if parsed.scheme not in {"http", "https"}:
-                raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+        parsed = _parse_url_source(self.source or "")
+        if parsed is not None:
             inferred = unquote(Path(parsed.path.rstrip("/")).name)
             if not explicit_name and not inferred:
                 raise ValidationError("Could not infer a File name from the URL")
@@ -231,6 +240,8 @@ class File(
         if not data.get("path"):
             data["path"] = asset_info.get("instanceId") or asset_info.get("assetPath")
         data.setdefault("fileType", "file")
+        # ``source`` is a local path or URL the caller chose; a backend record never sets it.
+        data.pop("source", None)
         obj = cls(**data)
         obj.context = cls.context
         obj.is_temp = False
@@ -459,12 +470,10 @@ class File(
 
     @contextmanager
     def _local_source(self, source: str, *, replacing: bool = False) -> Iterator[str]:
-        parsed = urlparse(source)
-        if parsed.scheme and parsed.scheme not in {"http", "https"}:
-            raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+        parsed = _parse_url_source(source)
         temporary_path: Optional[str] = None
         try:
-            if parsed.scheme in {"http", "https"}:
+            if parsed is not None:
                 suffix = Path(parsed.path).suffix
                 # ``source`` is caller-supplied and its body is uploaded to the
                 # platform, so it is the same SSRF sink as the remote-code fetch
@@ -851,6 +860,23 @@ class File(
         finally:
             temporary.unlink(missing_ok=True)
         return str(target)
+
+
+def _parse_url_source(source: str) -> Optional[ParseResult]:
+    """Return the parsed URL for an HTTP(S) source, or None for a local path.
+
+    A single-letter scheme is a Windows drive letter (``C:/data/a.txt`` parses
+    with scheme ``c``), so it is a local path, not a URL.
+
+    Raises:
+        ValidationError: If the source has any other non-HTTP(S) scheme.
+    """
+    parsed = urlparse(source)
+    if not parsed.scheme or len(parsed.scheme) == 1:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+    return parsed
 
 
 def _declared_length(response: Any) -> Optional[int]:

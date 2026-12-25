@@ -162,3 +162,45 @@ class TestRunBudgetOnTheSessionPath:
             budget=Budget(max_duration_seconds=600), execution_params={"budget": {"maxDurationSeconds": 7200}}
         )
         assert _agent()._default_poll_timeout({}, session_config=config) == 7200 + ALLOWANCE
+
+
+class TestRunBudgetsAcrossTheMessagesOfASession:
+    """A run cap is saved to the session, so later runs must keep it."""
+
+    @staticmethod
+    def _run(agent, session, params):
+        agent._apply_run_overrides_to_session(session, {"execution_params": params})
+        return session.execution_config.to_api_dict()["executionParams"]
+
+    @pytest.mark.filterwarnings("ignore::UserWarning")
+    @pytest.mark.parametrize("reloaded", [False, True])
+    def test_a_later_override_keeps_the_caps_of_earlier_runs(self, reloaded):
+        agent, session = _agent(), MagicMock()
+        session.execution_config = ExecutionConfig(budget=Budget(max_duration_seconds=600))
+
+        self._run(agent, session, {"budget": {"maxDurationSeconds": 7200}})
+        if reloaded:
+            session.execution_config = ExecutionConfig.from_dict(session.execution_config.to_api_dict())
+        sent = self._run(agent, session, {"budget": {"max_cost": 5}})
+        assert sent["budget"] == {"maxDurationSeconds": 7200, "maxCost": 5}
+
+        sent = self._run(agent, session, {"max_tokens": 9})
+        assert sent == {"maxTokens": 9, "budget": {"maxDurationSeconds": 7200, "maxCost": 5}}
+
+    @pytest.mark.filterwarnings("ignore::UserWarning")
+    def test_the_agent_budget_only_fills_caps_the_run_leaves_unset(self):
+        agent, session = _agent(Budget(max_duration_seconds=600, max_iterations=10)), MagicMock()
+        session.execution_config = None
+        sent = self._run(agent, session, {"budget": {"maxDurationSeconds": 7200}})
+        assert sent["budget"] == {"maxDurationSeconds": 7200, "maxIterations": 10}
+
+    def test_an_unknown_field_warns_once_at_the_caller_and_is_not_stored(self):
+        agent, session = _agent(), MagicMock()
+        session.execution_config = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sent = self._run(agent, session, {"budget": {"maxCost": 5, "max_duration": 60}})
+            self._run(agent, session, {"max_tokens": 9})
+        unknown = [w for w in caught if "unknown field" in str(w.message)]
+        assert [w.filename for w in unknown] == [__file__]
+        assert sent["budget"] == {"maxCost": 5}

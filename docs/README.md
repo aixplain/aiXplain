@@ -150,6 +150,53 @@ and `result.warnings` tells you, as the example shows. Only `bash` takes options
 > Requires the built-in toolkit rollout on the backend. Until it ships, the
 > field is accepted by the SDK but has no effect on a run.
 
+### Make an agent faster
+
+These settings are saved with the agent, so every later `agent.run(...)` uses them:
+
+```python
+from aixplain.v2 import Aixplain, EffortPolicy, EffortRouter
+
+aix = Aixplain()
+
+agent = aix.Agent(
+    name="Research assistant",
+    description="Answers questions with a search tool.",
+    instructions="Search before you answer a factual question.",
+    tools=[search],
+    llm={"id": "<llm id>", "parameters": {"temperature": 0.3, "repetition_penalty": 1.15}},
+    max_tokens=4096,
+    effort_policy=EffortPolicy(
+        router=EffortRouter(backend="judge", threshold=0.15),  # is a tool needed at all?
+        direct_effort="none",
+        tool_select_effort="medium",
+        after_tool_effort="low",
+        max_tool_calls_per_turn=2,
+        tool_select_note="Write one specific query.",
+    ),
+    tool_result_max_chars=20_000,
+    tool_result_trim={"search": {"keep_fields": ["title", "url", "text"], "max_items": 5}},
+    tool_overrides={"search": {"name": "web_search"}},
+    thinking_deadline_seconds=8,  # then answer without more thinking
+)
+agent.save()
+
+agent.run("Who won the last final?")
+
+# For one run:
+agent.run("Hi", execution_params={"effort_policy": {"after_tool_effort": "none"}})
+agent.run("Compare both reports.", execution_params={"effort_policy": False})
+```
+
+A plain dict works in place of each class, in snake_case or camelCase. Set a field
+to `None` and save to clear it. A run uses the settings saved on the platform, not the
+ones the local object holds, so save before you run. A run's `effort_policy` is merged over the saved one
+field by field, and the settings keyed by tool are merged by tool.
+A model call dropped at `thinking_deadline_seconds` or
+`after_tool_thinking_deadline_seconds` is made again without thinking; the provider
+still bills the dropped call, which is not in the run's usage. A team's
+sub-agents use the settings saved on each of them.
+
 ### Build a multi-agent team
 
 ```python

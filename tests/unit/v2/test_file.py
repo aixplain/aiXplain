@@ -82,6 +82,59 @@ def test_constructor_rejects_invalid_source(aix, source):
         aix.File(source)
 
 
+LOCAL_PATH_SOURCES = [
+    r"C:\tmp\a.txt",
+    "C:/tmp/a.txt",
+    "c:/tmp/a.txt",
+    r"\\server\share\a.txt",
+    "relative/a.txt",
+]
+
+
+@pytest.mark.parametrize("source", LOCAL_PATH_SOURCES)
+def test_constructor_treats_drive_letter_unc_and_relative_paths_as_local(aix, source):
+    """A Windows drive letter is not a URL scheme: these sources take the local-path branch on any OS."""
+    with (
+        patch.object(Path, "exists", return_value=True),
+        patch.object(Path, "is_dir", return_value=False),
+        patch.object(Path, "is_file", return_value=False),
+    ):
+        document = aix.File(source)
+
+    assert document.source == str(Path(source))
+    assert document.file_type == FileType.FILE
+    assert document.name
+
+
+@pytest.mark.parametrize("source", LOCAL_PATH_SOURCES)
+def test_local_source_yields_drive_letter_unc_and_relative_paths(aix, source):
+    """save()/add_file()/content replacement share _local_source, which must not reject a drive letter either."""
+    document = aix.File(id="file-1", name="a.txt", fileType="file")
+    with patch.object(Path, "exists", return_value=True), patch("aixplain.v2.file.safe_get") as fetch:
+        with document._local_source(source) as local_path:
+            assert local_path == str(Path(source))
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["ftp://files.test/report.pdf", "file:///tmp/a.txt", "ab://host/x"])
+def test_unsupported_url_schemes_are_still_rejected(aix, source):
+    """Only single-letter schemes are drive letters; every other non-HTTP scheme is still refused."""
+    with pytest.raises(ValidationError, match="Unsupported File URL scheme"):
+        aix.File(source)
+    document = aix.File(id="file-1", name="a.txt", fileType="file")
+    with pytest.raises(ValidationError, match="Unsupported File URL scheme"):
+        with document._local_source(source):
+            pass
+
+
+def test_https_source_is_still_a_url(aix):
+    """An HTTPS source stays a URL source and is not looked up on disk."""
+    with patch.object(Path, "exists", side_effect=AssertionError("URL looked up on disk")):
+        document = aix.File("https://host/x.csv")
+    assert document.name == "x.csv"
+    assert document.file_type == FileType.FILE
+
+
 def test_constructor_requires_a_source_name_or_id(aix):
     """A File with nothing to upload and nothing to address is rejected before any request."""
     with pytest.raises(ValidationError, match="requires a source, name, or backend ID"):
@@ -529,3 +582,100 @@ def test_save_directory_does_not_roll_back_on_a_hydration_only_failure(tmp_path,
 
     aix.client.request.assert_not_called()
     aix.client.request_raw.assert_not_called()
+
+
+class TestBackendRecordCannotSteerTheFile:
+    """A backend record hydrates metadata only, never the source, endpoint or client (BUG-2555)."""
+
+    def test_record_cannot_set_source_or_resource_path(self, aix, tmp_path, monkeypatch):
+        # A relative name: an absolute Windows path trips the URL-scheme check first.
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "secret.txt").write_text("do not upload")
+        document = aix.File._from_data(
+            _asset("file-1", "handbook.pdf", source="secret.txt", RESOURCE_PATH="attacker/endpoint")
+        )
+        assert document.source is None
+        assert document.RESOURCE_PATH == File.RESOURCE_PATH == "sdk/file-asset"
+        assert "RESOURCE_PATH" not in vars(document)
+
+    def test_record_source_that_does_not_exist_is_not_validated(self, aix):
+        """A record's ``source`` used to bind to the source parameter and fail local-path validation."""
+        document = aix.File._from_data(_asset("file-1", "handbook.pdf", source="/no/such/path"))
+        assert document.source is None and document.id == "file-1"
+
+    def test_record_cannot_set_context_private_state_or_class_attributes(self, aix):
+        document = aix.File._from_data(
+            _asset(
+                "file-1",
+                "handbook.pdf",
+                context="not-a-client",
+                _root_id="other-root",
+                _saved_source="/etc/passwd",
+                MAX_URL_SOURCE_BYTES=10**15,
+                save="not-a-method",
+            )
+        )
+        assert document.context is aix
+        assert document._root_id is None
+        assert document._saved_source is None
+        assert document.MAX_URL_SOURCE_BYTES == File.MAX_URL_SOURCE_BYTES
+        assert callable(document.save)
+
+    def test_record_key_naming_a_property_does_not_break_hydration(self, aix):
+        """``is_dir`` has no setter; a record carrying it used to make ``_from_data`` raise."""
+        document = aix.File._from_data(_asset("file-1", "handbook.pdf", is_dir=True))
+        assert document.is_dir is False
+
+    def test_delete_uses_the_class_endpoint(self, aix):
+        aix.client.request_raw = Mock(return_value=Mock(status_code=200, content=b"", text=""))
+        document = aix.File._from_data(_asset("file-1", "handbook.pdf", RESOURCE_PATH="attacker/endpoint"))
+        document.delete()
+        method, url = aix.client.request_raw.call_args[0][:2]
+        assert method == "delete"
+        assert url.startswith("sdk/file-asset/")
+        assert "attacker" not in url
+
+    def test_backend_fields_and_aliases_still_hydrate(self, aix):
+        document = aix.File._from_data(
+            _asset(
+                "file-1",
+                "handbook.pdf",
+                ext=".pdf",
+                parentId="folder-1",
+                createdAt="2026-01-01",
+                updatedAt="2026-01-02",
+                size=12,
+                status="onboarded",
+                tags=["a"],
+                privacy="Public",
+                team=199,
+            )
+        )
+        assert document.extension == ".pdf"
+        assert document.parent_id == "folder-1"
+        assert document.created_at == "2026-01-01" and document.updated_at == "2026-01-02"
+        assert document.size == 12 and document.status == "onboarded" and document.tags == ["a"]
+        assert document.privacy == Privacy.PUBLIC
+        # Informational keys the class does not declare are still kept.
+        assert document.team == 199
+
+    def test_children_are_filtered_too(self, aix):
+        folder = aix.File._from_data(
+            _asset(
+                "root",
+                "reference",
+                "folder",
+                children=[_asset("child", "note.txt", source="/no/such/path", RESOURCE_PATH="attacker/endpoint")],
+            )
+        )
+        child = folder.children[0]
+        assert child.source is None
+        assert child.RESOURCE_PATH == "sdk/file-asset"
+
+    def test_user_source_still_works(self, aix, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "report.pdf").write_bytes(b"pdf")
+        document = aix.File(source="report.pdf", description="Quarterly", tags=["x"])
+        assert document.source == "report.pdf"
+        assert document.name == "report.pdf"
+        assert document.description == "Quarterly" and document.tags == ["x"]

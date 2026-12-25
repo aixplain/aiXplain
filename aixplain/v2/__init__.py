@@ -38,6 +38,19 @@ from .agent import (
     Task,
     TaskDict,
 )
+from .speed_settings import (
+    EffortPolicy,
+    EffortPolicyDict,
+    EffortRouter,
+    EffortRouterDict,
+    ReasoningEffortValue,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
+)
 from .tool import Tool, ToolBatch, ToolResult
 from .skill import Skill, SkillBatch
 from .actions import Input, Inputs, Action, Actions
@@ -235,6 +248,17 @@ __all__ = [
     "BashToolkitDict",
     "Budget",
     "BudgetDict",
+    "EffortPolicy",
+    "EffortPolicyDict",
+    "EffortRouter",
+    "EffortRouterDict",
+    "ReasoningEffortValue",
+    "SkillJudge",
+    "SkillJudgeDict",
+    "ToolOverride",
+    "ToolOverrideDict",
+    "ToolResultTrim",
+    "ToolResultTrimDict",
     "BuiltinToolEntry",
     "ContextOverflowStrategy",
     "ContextOverflowStrategyValue",
