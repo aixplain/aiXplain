@@ -5,7 +5,7 @@ import logging
 import re
 import warnings
 from collections.abc import Iterable, Mapping
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -1708,17 +1708,15 @@ class Agent(
         onboarded agent's run. Adding or removing a whole tool is still
         detected; ``save()`` persists changed values unconditionally.
         """
-        original_tools = self.tools
-        original_files = self.files
-        try:
-            self.tools = [self._tool_identity(tool) for tool in original_tools or []]
-            # Files can now hold live File objects (mirrors tools) — reduce them
-            # the same way, or to_dict() would recurse into File's ``context``.
-            self.files = [self._file_identity(file) for file in original_files or []]
-            state = super()._get_serializable_state()
-        finally:
-            self.tools = original_tools
-            self.files = original_files
+        # Serialize a shallow copy instead of swapping fields on ``self``: a swap
+        # and restore races with other threads reading ``is_modified`` on the
+        # same agent and could leave ``self.tools`` as identity dicts (BUG-2553).
+        # Files can now hold live File objects (mirrors tools) — reduce them
+        # the same way, or to_dict() would recurse into File's ``context``.
+        state = self._serialization_view(
+            tools=[self._tool_identity(tool) for tool in self.tools or []],
+            files=[self._file_identity(file) for file in self.files or []],
+        ).to_dict()
         # The public to_dict() carries the budget for dump/reload, but the budget
         # has never counted toward ``is_modified``; keep it that way.
         state.pop("budget", None)
@@ -1728,6 +1726,17 @@ class Agent(
             state["strategy"] = (self.strategy or StaticGraphStrategy()).to_dict(validate=False)
             state["graphVersion"] = self.graph_version
         return state
+
+    def _serialization_view(self, **fields: Any) -> "Agent":
+        """Return a shallow copy of this agent with *fields* replaced, for ``to_dict()``.
+
+        Neither ``__init__`` nor ``__setattr__`` runs on the copy, and ``self`` is
+        never mutated, so serializing is safe when several threads share the agent
+        and leaves the agent intact if ``to_dict()`` raises (BUG-2553).
+        """
+        view = copy(self)
+        view.__dict__.update(fields)
+        return view
 
     @staticmethod
     def _tool_identity(tool: Any) -> dict:
@@ -3299,7 +3308,7 @@ class Agent(
         from .inspector import Inspector
 
         # Pre-serialize inspectors before to_dict() to avoid dataclass_json issues
-        original_inspectors = self.inspectors
+        serialized_inspectors = self.inspectors
         if self.inspectors:
             serialized_inspectors = []
             for inspector in self.inspectors:
@@ -3309,32 +3318,26 @@ class Agent(
                     serialized_inspectors.append(inspector)
                 else:
                     raise ValueError(f"Inspector must be Inspector or dict, got {type(inspector)}")
-            self.inspectors = serialized_inspectors
 
         # Pre-serialize inspector_targets to strings
-        original_inspector_targets = self.inspector_targets
+        serialized_targets = self.inspector_targets
         if self.inspector_targets:
-            self.inspector_targets = [
+            serialized_targets = [
                 target if isinstance(target, str) else str(target) for target in self.inspector_targets
             ]
 
         # Null out tools and files before to_dict(): dataclass_json would otherwise
         # recurse into Tool/Model/File objects (which raise on their ``context``
         # descriptor). The real payloads are rebuilt from ``self.tools`` /
-        # ``self._original_files`` below.
-        original_tools = self.tools
-        self.tools = []
-        original_files_field = self.files
-        self.files = []
-
-        # Now call to_dict() with inspectors and inspector_targets already serialized
-        payload = self.to_dict()
-
-        # Restore original values
-        self.inspectors = original_inspectors
-        self.inspector_targets = original_inspector_targets
-        self.tools = original_tools
-        self.files = original_files_field
+        # ``self._original_files`` below. The overrides go on a shallow copy, never
+        # on ``self``, so a concurrent reader or a failing to_dict() cannot leave
+        # the agent with emptied fields (BUG-2553).
+        payload = self._serialization_view(
+            inspectors=serialized_inspectors,
+            inspector_targets=serialized_targets,
+            tools=[],
+            files=[],
+        ).to_dict()
 
         # Budget is the single source of truth for the persisted iteration cap.
         # Drop the deprecated standalone ``maxIterations`` and emit the persisted
