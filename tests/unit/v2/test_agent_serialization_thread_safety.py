@@ -137,7 +137,10 @@ class TestSerializationDoesNotMutateAgent:
         agent, _tools = _agent_with_tools(2)
 
         state = agent._get_serializable_state()
-        assert state["tools"] == [{"id": "m0", "type": agent.tools[0].type}, {"id": "m1", "type": agent.tools[1].type}]
+        assert state["tools"] == [
+            {"id": "m0", "type": agent.tools[0].type, "timeout": None},
+            {"id": "m1", "type": agent.tools[1].type, "timeout": None},
+        ]
         assert state["files"] == [{"id": "file-1"}]
 
         payload = agent.build_save_payload()
