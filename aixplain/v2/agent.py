@@ -3758,11 +3758,26 @@ class Agent(
         We warn because this mutates the session's ``executionConfig`` for
         every subsequent message in the session, not just this run.
         """
-        from .session import ExecutionConfig
+        from .session import EXECUTION_PARAMS_MAP, ExecutionConfig
 
         provided = {key: kwargs[key] for key in self._SESSION_EXECUTION_OVERRIDES if kwargs.get(key) is not None}
 
         current = ExecutionConfig.coerce(session.execution_config)
+
+        # ``execution_params`` is one field, so ``replace`` below would swap the
+        # stored dict for the run's wholesale and drop every key the run did not
+        # repeat (e.g. outputFormat / expectedOutput). Merge it key by key, the
+        # run winning, with both spellings of a key collapsed to the wire one.
+        # The deprecated ``max_iterations`` is not in the map but is accepted in
+        # both spellings (``to_api_dict`` folds it into the budget), so add it.
+        key_map = {**EXECUTION_PARAMS_MAP, "max_iterations": "maxIterations"}
+        stored_params = current.execution_params if current is not None else None
+        if isinstance(stored_params, dict) and isinstance(provided.get("execution_params"), dict):
+            provided["execution_params"] = {
+                key_map.get(k, k): v
+                for params in (stored_params, provided["execution_params"])
+                for k, v in params.items()
+            }
 
         # Rebuild *from the stored config*, never from an enumerated field list:
         # a hardcoded ``base`` dict omitted ``budget``, so every session run with
