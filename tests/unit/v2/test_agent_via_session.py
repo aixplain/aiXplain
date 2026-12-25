@@ -630,20 +630,78 @@ class TestRunWithSessionRejectsLegacyKwargs:
 
 
 # ---------------------------------------------------------------------------
-# 7. run_async with session= is not implemented
+# 7. run_async with session= posts the message and does not wait for the run
 # ---------------------------------------------------------------------------
 
 
-class TestRunAsyncWithSessionNotImplemented:
-    def test_run_async_with_session_not_implemented(self):
+class TestRunAsyncWithSession:
+    @staticmethod
+    def _agent_and_session(request_id="req_async"):
         ctx = _make_mock_context()
-        ctx.Session = Mock()
-        BoundAgent = _bound_agent(ctx)
-        agent = BoundAgent(id="agent_99", name="A")
+        agent = _bound_agent(ctx)(id="agent_99", name="A")
         agent._update_saved_state()
+        session = Session(agent_id="agent_99", name="thread")
+        session.id = "sess_async"
+        session.add_message = Mock(return_value=_user_message(request_id=request_id))
+        return ctx, agent, session
 
-        with pytest.raises(NotImplementedError, match="session"):
-            agent.run_async("hi", session="sess_x")
+    def test_it_returns_a_pollable_result_without_polling(self):
+        ctx, agent, session = self._agent_and_session()
+
+        result = agent.run_async("hi", session=session)
+
+        session.add_message.assert_called_once()
+        assert session.add_message.call_args.kwargs["content"] == "hi"
+        ctx.client.get.assert_not_called()
+        assert isinstance(result, AgentRunResult)
+        assert (result.status, result.completed) == ("IN_PROGRESS", False)
+        assert result.url == "https://platform-api.aixplain.com/sdk/agents/req_async/result"
+        assert (result.session_id, result.request_id) == ("sess_async", "req_async")
+
+        ctx.client.get.return_value = _success_result(session_id="sess_async", request_id="req_async")
+        assert agent.sync_poll(result.url).data.output == "hi back!"
+
+    def test_a_session_id_is_resolved(self):
+        ctx, agent, session = self._agent_and_session()
+        ctx.Session = Mock()
+        ctx.Session.get.return_value = session
+
+        assert agent.run_async("hi", session="sess_async").session_id == "sess_async"
+        ctx.Session.get.assert_called_once_with("sess_async")
+
+    def test_it_never_uses_the_direct_run_endpoint(self):
+        ctx, agent, session = self._agent_and_session()
+        agent.run_async("hi", session=session)
+        assert "/run" not in str(ctx.client.mock_calls)
+
+    def test_the_rules_of_a_session_run_apply(self):
+        _, agent, session = self._agent_and_session()
+        with pytest.raises(ValueError, match="history"):
+            agent.run_async("hi", session=session, history=["x"])
+        with pytest.raises(ValueError, match="string queries"):
+            agent.run_async({"a": 1}, session=session)
+        session.add_message.assert_not_called()
+
+    def test_an_onboarded_agent_with_unsaved_edits_is_refused(self):
+        _, agent, session = self._agent_and_session()
+        agent.status = "onboarded"
+        agent._update_saved_state()
+        agent.instructions = "changed"
+        with pytest.raises(ValueError, match="onboarded"):
+            agent.run_async("hi", session=session)
+        session.add_message.assert_not_called()
+
+    def test_a_run_that_did_not_start_raises(self):
+        _, agent, session = self._agent_and_session(request_id=None)
+        with pytest.raises(ValueError, match="requestId"):
+            agent.run_async("hi", session=session)
+
+    def test_an_early_result_from_before_run_is_returned(self):
+        _, agent, session = self._agent_and_session()
+        early = AgentRunResult(status="SUCCESS", completed=True)
+        with patch.object(type(agent), "before_run", return_value=early):
+            assert agent.run_async("hi", session=session) is early
+        session.add_message.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
