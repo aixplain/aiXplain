@@ -20,6 +20,8 @@ import aixplain
 import aixplain.v2 as v2
 from aixplain import (
     Agent,
+    BashToolkit,
+    BashToolkitDict,
     Budget,
     BudgetDict,
     ContextOverflowStrategy,
@@ -28,6 +30,18 @@ from aixplain import (
     OutputFormatValue,
     Task,
     TaskDict,
+)
+from aixplain import (
+    EffortPolicy,
+    EffortPolicyDict,
+    EffortRouter,
+    EffortRouterDict,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
 )
 from aixplain import ProgressFormat, ProgressFormatValue
 from aixplain import APIKeyLimits, APIKeyLimitsDict, TokenType, TokenTypeValue
@@ -77,6 +91,7 @@ ENUM_ALIASES = [
 #: Every input config dataclass and the ``TypedDict`` that describes it.
 STRUCT_DICTS = [
     (APIKeyLimits, APIKeyLimitsDict),
+    (BashToolkit, BashToolkitDict),
     (Budget, BudgetDict),
     (ExecutionConfig, ExecutionConfigDict),
     (Task, TaskDict),
@@ -88,7 +103,16 @@ STRUCT_DICTS = [
     (Graph, GraphDict),
     (RetryPolicy, RetryPolicyDict),
     (StaticGraphStrategy, StaticGraphStrategyDict),
+    (EffortPolicy, EffortPolicyDict),
+    (EffortRouter, EffortRouterDict),
+    (SkillJudge, SkillJudgeDict),
+    (ToolOverride, ToolOverrideDict),
+    (ToolResultTrim, ToolResultTrimDict),
 ]
+
+#: Keys a dict form requires though its dataclass defaults them. ``BashToolkit`` knows
+#: its toolkit from its type, but a dict in the mixed ``builtin_tools`` list has to name it.
+DISCRIMINATOR_KEYS = {BashToolkitDict: {"toolkit"}}
 
 
 # -- Drift guards -------------------------------------------------------------------
@@ -127,7 +151,7 @@ def test_typed_dict_requires_exactly_what_the_struct_requires(struct, typed_dict
         f.name
         for f in dataclasses.fields(struct)
         if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
-    }
+    } | DISCRIMINATOR_KEYS.get(typed_dict, set())
     assert set(typed_dict.__required_keys__) == struct_required, (
         f"{typed_dict.__name__} requires {sorted(typed_dict.__required_keys__)} but "
         f"{struct.__name__} requires {sorted(struct_required)}: a dict would type-check and then "

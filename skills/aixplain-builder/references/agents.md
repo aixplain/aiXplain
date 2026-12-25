@@ -35,6 +35,12 @@ Constructor parameters (all verified against the SDK):
 | `files` | `[]` | `aix.File` objects/dicts/ids permanently attached to the agent — each must be `save()`d first (see Files). |
 | `budget` | `Budget(None, None, None)` | Cost / duration / iteration caps. Always present; all-`None` means no enforcement. |
 | `context_overflow_strategy` | `None` | `"truncate"` (engine default) \| `"summarize"` — how the working context is trimmed. |
+| `effort_policy` | `None` | `EffortPolicy` or dict: reasoning effort per step, a router for messages that need no tool, a cap on tool calls per turn. |
+| `thinking_deadline_seconds` / `after_tool_thinking_deadline_seconds` | `None` | Longest silent thinking of one model call. Past it the call is made again without thinking; the dropped call is still billed. |
+| `tool_result_max_chars` / `tool_result_max_chars_by_tool` | `None` | Most characters of a tool result the model reads (0 = no limit, else at least 64). |
+| `tool_overrides` | `None` | `{tool: {"name", "description", "parameters"}}` as the model sees the tool. |
+| `tool_result_trim` | `None` | `{tool: {"keep_fields", "max_items", "max_words"}}` for JSON results. |
+| `skill_judge` | `None` | `SkillJudge` or dict: tuning of the judge for `activation: auto` skills. Saved only, not per run. |
 | `planner` / `supervisor` / `response_generator` | `None` | LLM overrides for the coordination micro-agents. A `Model`, model id str, or dict — **not** an asset path (same `model.Invalid id` trap as `llm`). (Renamed from `planner_id` / `supervisor_id`; `response_generator` is new and serializes to the wire key `responder`.) |
 | `max_iterations` | `None` | **Deprecated.** Constructor value is folded into `budget.max_iterations` with a `DeprecationWarning`. |
 | `max_tokens` | `2048` | Caps **output** tokens. |
@@ -394,7 +400,7 @@ print(agent.name, agent.status, agent.tools)
 | Multi-turn agent has no memory | You passed `session_id=` — it is silently dropped. Use `session=` with an `aix.Session`. |
 | `ValueError: session=… runs do not support legacy run kwargs` | Drop `tasks`/`prompt`/`inspectors`/`history`/`variables`, or run without a session. |
 | Answer cut short | Raise `agent.max_tokens` (default 2048), then `save()`. |
-| `model response was cut off because the maximum token limit was reached` | Different cause: the **LLM's** own cap. Set `llm.inputs.max_tokens`, re-assign `agent.llm`, then `save()`. |
+| `model response was cut off because the maximum token limit was reached` | The output cap was reached. Raise `agent.max_tokens`, then `save()`. `llm.inputs.max_tokens` has no effect on `agent.run()`. |
 | `model.Invalid id` on save | `llm` or `planner` got an asset *path* string. Pass `aix.Model.get(path)` or a model id. |
 | `… must be saved before saving the agent` (subagents) | Save the team with `team.save(save_subcomponents=True)`. |
 | Agent ignores a tool | Inspect `r.data.steps`; sharpen the tool's `name`/`description` and the agent's `instructions`. Keep total tool params low. |

@@ -3,21 +3,23 @@
 import json
 import logging
 import re
+import time
 import warnings
-from copy import deepcopy
+from collections.abc import Iterable, Mapping
+from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Tuple, Union, Text
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Set, Tuple, Union, Text
 from typing_extensions import Unpack, NotRequired, TypedDict, Literal
 from dataclasses_json import dataclass_json, config
 
 from pydantic import BaseModel
 
 from ._expected_output import expected_output_to_wire
-from .enums import AssetStatus, AssetStatusValue, ResponseStatus
+from .enums import AssetStatus, AssetStatusValue, BuiltinToolkit, ResponseStatus
 from .model import Model, _model_sort_field, _validate_tool_timeout
 from .file import File
 from .skill import Skill
@@ -32,11 +34,28 @@ from .exceptions import (
 )
 from .exceptions import create_operation_failed_error
 from .mixins import ToolableMixin
-from .plain_data import WireValue, coerce_enum, coerce_struct_list, struct_fields, wire_value
+from .plain_data import WireDict, WireValue, coerce_enum, coerce_struct, coerce_struct_list, struct_fields, wire_value
+from .speed_settings import (
+    RUN_WIRE_KEYS as _RUN_SPEED_KEYS,
+    WIRE_KEYS as _SPEED_KEYS,
+    EffortPolicy,
+    EffortPolicyDict,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
+    coerce_setting,
+    run_params_to_wire,
+    setting_from_wire,
+    setting_to_wire,
+)
 from ..utils.user_info_utils import build_run_metadata
 
 from .resource import (
     _caller_stacklevel,
+    _caller_timeout_seconds,
     _deprecates_per_call_api_key,
     BaseResource,
     SearchResourceMixin,
@@ -288,6 +307,11 @@ def _role_field(*, save_key: str, default: Any = None) -> Any:
     )
 
 
+def _speed_field(name: str) -> Any:
+    """Dataclass field for one speed setting; ``to_dict`` / ``from_dict`` handle it by hand."""
+    return field(default=None, metadata=config(field_name=_SPEED_KEYS[name], exclude=lambda v: True))
+
+
 @dataclass(frozen=True)
 class _RoleSpec:
     """One row of role configuration shared by save / run / fetch.
@@ -337,7 +361,9 @@ class AgentRunParams(BaseRunParams):
         tasks: List of tasks for the agent
         prompt: Custom prompt override
         history: Conversation history
-        execution_params: Execution parameters (maxTokens, etc.). Passing
+        execution_params: Execution parameters (maxTokens, etc.), including the
+            agent's speed settings for this run (``effort_policy``,
+            ``tool_result_trim``, ...; see :class:`Agent`). Passing
             ``max_iterations`` here is deprecated; set ``agent.budget.max_iterations``
             instead. A deprecated value is folded into ``budget.max_iterations``
             (the agent's budget wins on conflict) and the standalone key is not
@@ -564,6 +590,23 @@ class Artifact:
         return artifacts
 
 
+_FLAT_STEP_NAME_KEYS = ("tool", "toolName", "name", "action")
+
+
+def _step_unit_names(steps: Any) -> Set[str]:
+    """Collect the name of the unit each run step executed (``step["unit"]["name"]``)."""
+    names: Set[str] = set()
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        unit = step.get("unit")
+        if isinstance(unit, dict) and isinstance(unit.get("name"), str):
+            names.add(unit["name"])
+            continue
+        names.update(step[key] for key in _FLAT_STEP_NAME_KEYS if isinstance(step.get(key), str))
+    return names
+
+
 @dataclass_json
 @dataclass
 class AgentError:
@@ -675,7 +718,7 @@ class AgentResponseData:
     )
 
     def __post_init__(self) -> None:
-        """Normalize ``artifacts`` and assemble ``governance`` from flat wire fields."""
+        """Normalize ``artifacts`` / ``warnings`` and assemble ``governance`` from flat wire fields."""
         # Also runs for direct construction, which never touches the field
         # decoder: ``AgentResponseData(artifacts=[{...}])`` must type its raw
         # dicts the way v1 does, and an explicit ``artifacts=None`` must land on
@@ -696,7 +739,16 @@ class AgentResponseData:
 @dataclass_json
 @dataclass
 class AgentRunResult(Result):
-    """Result from running an agent."""
+    """Result from running an agent.
+
+    Use ``result.data.steps`` to read steps while the run is in progress and after
+    it completes. If those steps are empty or unavailable, the progress tracker
+    falls back to ``result.progress["steps"]`` when supplied by the platform.
+    ``result.progress`` can be ``None`` after completion.
+
+    Steps may include nested subagent steps. Each step's ``unit``
+    dictionary can carry optional, nullable ``function`` and ``function_type`` strings.
+    """
 
     data: Optional[Union[AgentResponseData, Text]] = None  # Override type from base class
     session_id: Optional[Text] = field(default=None, metadata=config(field_name="sessionId"))
@@ -712,6 +764,7 @@ class AgentRunResult(Result):
     warnings: Optional[List[AgentWarning]] = field(
         default_factory=list, metadata=config(decoder=AgentWarning._coerce_list)
     )
+    progress: Optional[Dict[str, Any]] = field(default=None, metadata=config(exclude=lambda value: value is None))
 
     def __post_init__(self) -> None:
         """Promote diagnostic codes, the structured error and warnings the backend nests under ``data``.
@@ -876,6 +929,243 @@ class Task:
             ]
 
 
+#: The unit of each option a ``bash`` entry in ``builtin_tools`` may set, for the error messages.
+#: The agent engine reads exactly these two (``_BASH_ENTRY_OPTIONS`` in its payload adapter).
+_BASH_OPTION_UNITS = {"timeout": "seconds", "max_output_bytes": "bytes"}
+#: Wire spellings accepted in a bash dict besides the field names.
+_BASH_WIRE_ALIASES = {"maxOutputBytes": "max_output_bytes"}
+
+
+@dataclass_json
+@dataclass(kw_only=True)
+class BashToolkit:
+    """The ``bash`` built-in toolkit with its shell options, for ``Agent.builtin_tools``.
+
+    Use it in place of the plain ``"bash"`` name when the agent's shell commands need
+    a longer time limit or more output than the worker's defaults::
+
+        agent = aix.Agent(
+            name="Build agent",
+            instructions="Build the project and run its tests.",
+            builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=200_000)],
+        )
+
+    Args:
+        timeout: How long one shell command may run, in seconds. ``None`` keeps the
+            worker default (60 seconds).
+        max_output_bytes: How much output one command may return, in bytes. ``None``
+            keeps the worker default.
+
+    The SDK checks only that each value is a whole number greater than 0. The worker
+    applies its own upper limits (operator settings that can change). A value above
+    a limit is lowered to it, and the run result says so in ``result.warnings``.
+
+    The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 200000}``.
+    With no option set, the entry is sent as the plain name ``"bash"``.
+    """
+
+    # ``toolkit`` comes first so the wire object reads ``{"toolkit": "bash", ...}``.
+    toolkit: Literal["bash"] = field(default="bash", repr=False)
+    timeout: Optional[int] = field(default=None, metadata=config(exclude=lambda v: v is None))
+    max_output_bytes: Optional[int] = field(
+        default=None,
+        metadata=config(field_name="maxOutputBytes", exclude=lambda v: v is None),
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Validate on construction and on every later assignment."""
+        if name == "toolkit" and value != "bash":
+            raise ValidationError(
+                f"BashToolkit.toolkit is always 'bash', got {value!r}. "
+                "Use the plain toolkit name for any other toolkit."
+            )
+        if name in _BASH_OPTION_UNITS and value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(
+                    f"BashToolkit {name} must be a whole number of {_BASH_OPTION_UNITS[name]} greater than 0, "
+                    f"got {value!r}."
+                )
+        super().__setattr__(name, value)
+
+    def to_wire(self) -> Union[str, Dict[str, Any]]:
+        """Return the ``builtinTools`` entry: the plain name ``"bash"``, or an object with the options set."""
+        wire = self.to_dict()
+        return wire if len(wire) > 1 else "bash"
+
+    @classmethod
+    def _coerce(cls, value: Any) -> "BashToolkit":
+        """Build a ``BashToolkit`` from a ``BashToolkitDict``; ``maxOutputBytes`` is accepted too.
+
+        Not ``from_dict``: ``@dataclass_json`` owns that name, as the decoder of the wire form.
+
+        Raises:
+            ValidationError: If the dict does not name ``bash``, sets an unknown option,
+                sets an option twice, or sets an invalid value.
+        """
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping) or _builtin_entry_name(value) != "bash":
+            raise ValidationError(f"BashToolkit needs a dict with 'toolkit': 'bash', got {value!r}.")
+        # The name was matched as the engine reads it (``" Bash "`` is bash), so it is not passed on.
+        options = {key: item for key, item in value.items() if key != "toolkit"}
+        for alias, name in _BASH_WIRE_ALIASES.items():
+            if alias in options and name in options:
+                raise ValidationError(f"The bash entry sets {name!r} twice. Keep one of {name!r} and {alias!r}.")
+        # Checked here rather than left to ``coerce_struct``, whose message would also list ``toolkit``.
+        accepted = [name for name in struct_fields(cls) if name != "toolkit"]
+        unknown = sorted(str(key) for key in options if key not in accepted and key not in _BASH_WIRE_ALIASES)
+        if unknown:
+            raise ValidationError(
+                f"Unknown bash toolkit option(s): {', '.join(unknown)}. Accepted options: {', '.join(accepted)}."
+            )
+        return coerce_struct(options, cls, label="bash toolkit", aliases=_BASH_WIRE_ALIASES)
+
+
+class _BashToolkitDictRequired(TypedDict):
+    toolkit: Literal["bash"]
+
+
+class BashToolkitDict(_BashToolkitDictRequired, total=False):
+    """The dict form of :class:`BashToolkit`, for example ``{"toolkit": "bash", "timeout": 900}``.
+
+    ``toolkit`` is required here, though :class:`BashToolkit` defaults it: in a
+    ``builtin_tools`` list the dict has to say which toolkit it configures. The wire
+    spelling ``maxOutputBytes`` is accepted at runtime too.
+    """
+
+    timeout: int
+    max_output_bytes: int
+
+
+#: One ``Agent.builtin_tools`` entry: a toolkit name, or the bash toolkit with its options.
+BuiltinToolEntry = Union[str, BuiltinToolkit, BashToolkit, BashToolkitDict]
+
+
+def _builtin_entry_name(entry: Any) -> Optional[str]:
+    """The toolkit an entry names, stripped and lower-cased as the engine reads it; ``None`` if it names none."""
+    if isinstance(entry, BashToolkit):
+        return "bash"
+    raw = entry.get("toolkit") if isinstance(entry, Mapping) else entry
+    if isinstance(raw, Enum):
+        raw = raw.value
+    return raw.strip().lower() if isinstance(raw, str) else None
+
+
+def _coerce_builtin_entry(entry: Any) -> Any:
+    """Coerce one caller-written ``builtin_tools`` entry. Names pass unchecked; only dicts are validated.
+
+    A dict for ``bash`` becomes a :class:`BashToolkit`. A dict for any other toolkit
+    becomes its plain name, and raises if it sets options: the engine takes options for
+    ``bash`` only and would ignore them with a warning.
+    """
+    if isinstance(entry, Enum):
+        return entry.value
+    if not isinstance(entry, Mapping) or isinstance(entry, WireDict):
+        return entry
+    name = _builtin_entry_name(entry)
+    if name is None:
+        raise ValidationError(
+            "A dict in builtin_tools needs a 'toolkit' key whose value is the toolkit name, "
+            f"for example {{'toolkit': 'bash', 'timeout': 900}}. Got {dict(entry)!r}."
+        )
+    if name == "bash":
+        return BashToolkit._coerce(entry)
+    toolkit = entry["toolkit"].value if isinstance(entry["toolkit"], Enum) else entry["toolkit"]
+    options = sorted(str(key) for key in entry if key != "toolkit")
+    if options:
+        raise ValidationError(
+            f"Built-in toolkit {toolkit!r} takes no options, but the entry sets {', '.join(options)}. "
+            f"Only 'bash' takes options ({', '.join(_BASH_OPTION_UNITS)}). "
+            f"Use the plain name {toolkit!r} instead."
+        )
+    return toolkit
+
+
+def _sets_options(entry: Any) -> bool:
+    """Whether an entry carries toolkit options (a ``BashToolkit`` with a value set, or a dict with more than ``toolkit``)."""
+    if isinstance(entry, BashToolkit):
+        return entry.to_wire() != "bash"
+    return isinstance(entry, Mapping) and any(key != "toolkit" for key in entry)
+
+
+def _check_bash_options_apply(entries: List[Any]) -> None:
+    """Raise when a caller-made ``bash`` entry with options follows another ``bash`` entry.
+
+    The engine applies only the first ``bash`` entry's options. So
+    ``["bash", BashToolkit(timeout=900)]``, the result of appending to a fetched
+    list, would run with the 60 second default and only a warning on the run.
+    A fetched entry (:class:`WireDict`) is exempt: a read must not fail.
+    """
+    bash = [entry for entry in entries if _builtin_entry_name(entry) == "bash"]
+    for entry in bash[1:]:
+        if _sets_options(entry) and not isinstance(entry, WireDict):
+            raise ValidationError(
+                f"builtin_tools lists 'bash' {len(bash)} times, and the worker applies only the first "
+                f"bash entry's options. The options of {entry!r} would be ignored. "
+                f"Keep one bash entry: replace {bash[0]!r} with {entry!r}."
+            )
+
+
+def _normalize_builtin_tools(value: Any) -> Optional[List[Any]]:
+    """Coerce caller input for ``builtin_tools`` into a list. Toolkit names are never checked.
+
+    Strings pass through unchanged, enum members become their value, and dicts become
+    :class:`BashToolkit` or a plain name (:func:`_coerce_builtin_entry`).
+
+    Deliberately not a dataclasses-json ``decoder``: paired with this field's ``exclude``
+    that marks it auto-deserialize-only (``resource.py``, ``_is_auto_deserialize_only``),
+    and ``_create``'s merge loop would then overwrite the local list with the response —
+    which omits ``builtinTools`` entirely today, nulling it on every save.
+    """
+    if value is None:
+        return None
+    # A bare ``"file"`` would otherwise iterate into one toolkit per letter, and a bare
+    # dict into its keys.
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        value = [value]
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    return entries
+
+
+def _encode_builtin_tools(value: Optional[List[Any]]) -> Optional[List[Any]]:
+    """Serialize ``builtin_tools`` to the wire list, coercing entries added in place (``append``) too."""
+    if value is None:
+        return None
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    wire: List[Any] = []
+    for entry in entries:
+        if isinstance(entry, BashToolkit):
+            wire.append(entry.to_wire())
+        elif isinstance(entry, WireDict):
+            wire.append(deepcopy(dict(entry)))
+        else:
+            wire.append(entry)
+    return wire
+
+
+def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
+    """Decode one fetched ``builtinTools`` entry without raising.
+
+    An object becomes a :class:`BashToolkit` only when that encodes back to exactly the
+    same object, and only for the first ``bash`` entry: the engine ignores the options
+    of later ones. Anything else is kept verbatim (:class:`WireDict`), so a
+    fetched agent saved without edits sends its list back unchanged.
+    """
+    if not isinstance(entry, Mapping):
+        return entry
+    toolkit = None
+    if not after_bash:
+        try:
+            toolkit = BashToolkit._coerce(entry)
+        except ValidationError:
+            pass
+    if toolkit is not None and toolkit.to_wire() == dict(entry):
+        return toolkit
+    return WireDict(deepcopy(dict(entry)))
+
+
 class AgentSearchParams(BaseSearchParams):
     """Search parameters for agents.
 
@@ -896,7 +1186,62 @@ class Agent(
     DeleteResourceMixin[BaseDeleteParams, "Agent"],
     RunnableResourceMixin[AgentRunParams, AgentRunResult],
 ):
-    """Agent resource class."""
+    """Agent resource class.
+
+    An agent can be tuned for speed. These settings are saved with it, so every later
+    ``agent.run(...)`` uses them; ``None`` (the default) means not set::
+
+        agent = aix.Agent(
+            name="Research assistant",
+            description="Answers questions with a search tool.",
+            instructions="Search before you answer a factual question.",
+            tools=[search],
+            llm={"id": "<llm id>", "parameters": {"temperature": 0.3, "repetition_penalty": 1.15}},
+            max_tokens=4096,
+            effort_policy=EffortPolicy(
+                router=EffortRouter(backend="judge", threshold=0.15),
+                direct_effort="none",
+                tool_select_effort="medium",
+                after_tool_effort="low",
+                max_tool_calls_per_turn=2,
+                tool_select_note="Write one specific query.",
+            ),
+            thinking_deadline_seconds=8,
+        )
+        agent.save()
+        agent.run("Who won the last final?")
+
+        # One run only, in snake_case or camelCase:
+        agent.run("Hi", execution_params={"effort_policy": {"after_tool_effort": "none"}})
+
+    Attributes:
+        effort_policy: How much the model reasons at each step, and how many tools a turn
+            may call (:class:`~aixplain.v2.speed_settings.EffortPolicy` or a dict).
+        thinking_deadline_seconds: How long one model call may think before its first
+            word; past it the call is made again without thinking. The provider still
+            bills the dropped call, which is not in the run's usage.
+        after_tool_thinking_deadline_seconds: The same for a call that reads a tool's
+            result at a ``minimal`` or ``low`` effort. Once set, a call that was cut makes
+            the rest of the turn run without thinking.
+        tool_result_max_chars: Most characters of a tool result that the model reads.
+            0 means no limit; otherwise at least 64.
+        tool_result_max_chars_by_tool: The same for named tools: ``{tool: characters}``.
+        tool_overrides: The name, description and inputs the model sees of a tool:
+            ``{tool: {"name": ..., "description": ..., "parameters": [...]}}``.
+        tool_result_trim: What the model reads of a tool's JSON result:
+            ``{tool: {"keep_fields": [...], "max_items": ..., "max_words": ...}}``.
+        skill_judge: Tuning of the judge that loads the agent's ``activation: auto``
+            skills (:class:`~aixplain.v2.speed_settings.SkillJudge` or a dict). It cannot
+            be set for one run.
+
+    A run's value wins over the saved one. ``effort_policy`` is merged field by field
+    and the settings keyed by tool are merged by tool. For one run,
+    ``effort_policy=False``, ``tool_result_trim=False`` or a deadline of ``0`` turns the
+    saved setting off. Tool names used as keys are sent as written. A run, with or
+    without ``session=``, uses the settings saved on the platform and sends only the ones
+    passed in ``execution_params``: save after you change a field, or set one back to
+    ``None``, before you run the agent.
+    """
 
     RESOURCE_PATH = "v2/agents"
     POLL_URL_TEMPLATE = "sdk/agents/{execution_id}/result"
@@ -922,6 +1267,15 @@ class Agent(
 
     # Asset and tool fields
     tools: Optional[List[Dict[str, Any]]] = field(default_factory=list, metadata=config(field_name="tools"))
+
+    # Built-in worker toolkits enabled for this agent (``file`` / ``python`` /
+    # ``bash``). Names are forwarded unchecked: the worker validates and gates, not
+    # the SDK. ``BashToolkit`` (or its dict form) sets bash's shell options.
+    # ``None`` is omitted from the payload, so ``[]`` is how a caller clears them.
+    builtin_tools: Optional[List[BuiltinToolEntry]] = field(
+        default=None,
+        metadata=config(field_name="builtinTools", encoder=_encode_builtin_tools, exclude=lambda v: v is None),
+    )
 
     # Inspector and team mentalist/planner/supervisor/response-generator.
     inspector_id: Optional[str] = field(default=None, metadata=config(field_name="inspectorId"))
@@ -1012,6 +1366,18 @@ class Agent(
         default=None,
         metadata=config(field_name="contextOverflowStrategy", decoder=wire_value),
     )
+    # Speed settings (see speed_settings.py and the class docstring). ``None`` means
+    # not set. Dumped and decoded by hand in ``_agent_to_dict`` / ``_agent_from_dict``:
+    # tool names used as keys must not be converted, and keys a newer backend stored
+    # must survive a save.
+    effort_policy: Optional[Union[EffortPolicy, EffortPolicyDict]] = _speed_field("effort_policy")
+    thinking_deadline_seconds: Optional[float] = _speed_field("thinking_deadline_seconds")
+    after_tool_thinking_deadline_seconds: Optional[float] = _speed_field("after_tool_thinking_deadline_seconds")
+    tool_result_max_chars: Optional[int] = _speed_field("tool_result_max_chars")
+    tool_result_max_chars_by_tool: Optional[Dict[str, int]] = _speed_field("tool_result_max_chars_by_tool")
+    tool_overrides: Optional[Dict[str, Union[ToolOverride, ToolOverrideDict]]] = _speed_field("tool_overrides")
+    tool_result_trim: Optional[Dict[str, Union[ToolResultTrim, ToolResultTrimDict]]] = _speed_field("tool_result_trim")
+    skill_judge: Optional[Union[SkillJudge, SkillJudgeDict]] = _speed_field("skill_judge")
 
     def __post_init__(self) -> None:
         """Initialize agent after dataclass creation."""
@@ -1236,7 +1602,7 @@ class Agent(
             self.agents = [self._agent_reference_id(agent) for agent in self._original_agents]
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Keep ``self.budget`` a (never-None) ``Budget`` instance, and note role assignments.
+        """Keep ``self.budget`` a (never-None) ``Budget`` instance, normalize ``builtin_tools``, and note role assignments.
 
         Assigning ``agent.budget`` a dict / ``Budget`` / ``None`` is coerced into
         a ``Budget`` so attribute access (``agent.budget.max_cost = ...``) always
@@ -1251,6 +1617,12 @@ class Agent(
         recorded — ``_explicit_roles`` does not exist yet at that point — but
         such an object also has no recorded server fields, so suppression is off
         for it anyway. Hydration resets the set (see ``_record_server_fields``).
+
+        ``builtin_tools`` is normalized here rather than in ``__post_init__`` so
+        that ``agent.builtin_tools = "file"`` and ``agent.save(builtin_tools="file")``
+        get the same list coercion the constructor gives — otherwise a bare string
+        reaches the wire as ``"builtinTools": "file"`` instead of ``["file"]``, and a
+        bash options dict is not checked until save.
         """
         if name == "budget":
             coerced = self._coerce_budget(value, strict=True)
@@ -1258,6 +1630,8 @@ class Agent(
             if self._normalize_budget(value):
                 # Plain attribute (not a field); also set during __init__.
                 object.__setattr__(self, "_budget_ever_configured", True)
+        elif name == "builtin_tools":
+            value = _normalize_builtin_tools(value)
         elif name == "tasks":
             # Assignment has to coerce too. Left to ``__post_init__``, a dict
             # assigned afterwards stayed a dict -- and ``dataclass_json`` passes
@@ -1273,6 +1647,11 @@ class Agent(
                 super().__setattr__("graph_version", None)
         elif name == "strategy":
             value = StaticGraphStrategy.from_dict(value) if value is not None else None
+        elif name in _SPEED_KEYS:
+            value = coerce_setting(name, value)
+            if value is not None:
+                # Once set, clearing it has to be sent as null (see build_save_payload).
+                self.__dict__.setdefault("_speed_ever_configured", set()).add(name)
         elif name in _ENUM_FIELDS and value is not None and not isinstance(value, WireValue):
             # A backend-decoded string passes through, so a value this SDK predates cannot break reads.
             value = coerce_enum(value, _ENUM_FIELDS[name], label=name).value
@@ -1331,17 +1710,15 @@ class Agent(
         onboarded agent's run. Adding or removing a whole tool is still
         detected; ``save()`` persists changed values unconditionally.
         """
-        original_tools = self.tools
-        original_files = self.files
-        try:
-            self.tools = [self._tool_identity(tool) for tool in original_tools or []]
-            # Files can now hold live File objects (mirrors tools) — reduce them
-            # the same way, or to_dict() would recurse into File's ``context``.
-            self.files = [self._file_identity(file) for file in original_files or []]
-            state = super()._get_serializable_state()
-        finally:
-            self.tools = original_tools
-            self.files = original_files
+        # Serialize a shallow copy instead of swapping fields on ``self``: a swap
+        # and restore races with other threads reading ``is_modified`` on the
+        # same agent and could leave ``self.tools`` as identity dicts (BUG-2553).
+        # Files can now hold live File objects (mirrors tools) — reduce them
+        # the same way, or to_dict() would recurse into File's ``context``.
+        state = self._serialization_view(
+            tools=[self._tool_identity(tool) for tool in self.tools or []],
+            files=[self._file_identity(file) for file in self.files or []],
+        ).to_dict()
         # The public to_dict() carries the budget for dump/reload, but the budget
         # has never counted toward ``is_modified``; keep it that way.
         state.pop("budget", None)
@@ -1351,6 +1728,17 @@ class Agent(
             state["strategy"] = (self.strategy or StaticGraphStrategy()).to_dict(validate=False)
             state["graphVersion"] = self.graph_version
         return state
+
+    def _serialization_view(self, **fields: Any) -> "Agent":
+        """Return a shallow copy of this agent with *fields* replaced, for ``to_dict()``.
+
+        Neither ``__init__`` nor ``__setattr__`` runs on the copy, and ``self`` is
+        never mutated, so serializing is safe when several threads share the agent
+        and leaves the agent intact if ``to_dict()`` raises (BUG-2553).
+        """
+        view = copy(self)
+        view.__dict__.update(fields)
+        return view
 
     @staticmethod
     def _tool_identity(tool: Any) -> dict:
@@ -1524,6 +1912,7 @@ class Agent(
         "max_time": "maxTime",
         "expected_output": "expectedOutput",
         "context_overflow_strategy": "contextOverflowStrategy",
+        **_RUN_SPEED_KEYS,
     }
 
     # snake_case → camelCase wire keys for the nested executionParams.budget object.
@@ -1930,7 +2319,7 @@ class Agent(
         Raises:
             ResourceError: If the agent has been deleted.
             ValidationError: If an enum attribute shortcut has an unknown value, or a
-                tool's ``timeout`` is not a positive number of seconds.
+                ``builtin_tools`` entry or a tool's ``timeout`` is invalid.
             ValueError: If child components are not saved and save_subcomponents is False
         """
         # Guard before any child component is saved and before before_save()
@@ -1947,6 +2336,15 @@ class Agent(
         # with_hooks, which turns any other exception into a ResourceError.
         # Before _save_subcomponents(), so an invalid timeout saves nothing.
         self._validate_tool_timeouts()
+
+        # Check builtin_tools here, so a bad entry raises ValidationError itself rather than
+        # the generic save error, and before any child component is saved. Entries added in
+        # place (``agent.builtin_tools.append(...)``) never passed through ``__setattr__``.
+        _encode_builtin_tools(_normalize_builtin_tools(kwargs.get("builtin_tools", self.builtin_tools)))
+
+        # The speed settings too, for the same reasons.
+        for name in _SPEED_KEYS:
+            setting_to_wire(name, kwargs.get(name, getattr(self, name)))
 
         save_subcomponents = kwargs.pop("save_subcomponents", False)
 
@@ -2753,6 +3151,10 @@ class Agent(
             # offline. Also scope allowed_actions so as_tool() serializes them.
             tool.__dict__["actions"] = Actions(actions_map)
             tool.allowed_actions = list(actions_map.keys())
+        # The stored scope, not the snapshot's keys, is what the agent enables (ENG-4055).
+        stored_actions = entry.get("actions")
+        if isinstance(stored_actions, list) and stored_actions:
+            tool.allowed_actions = list(stored_actions)
         return tool
 
     @staticmethod
@@ -2803,7 +3205,14 @@ class Agent(
 
     @staticmethod
     def _input_values_for_api(inputs: Any) -> Dict[str, Any]:
-        """Extract changed/non-null model input values into a plain dict."""
+        """Extract non-null model input values into a plain dict.
+
+        A value equal to the model's catalog default keeps the camelCase name, which the
+        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value that
+        differs from the default may alter how the agent runs. That includes a value set
+        explicitly to the default and one restored by ``inputs.reset()``: both are still
+        sent under the ignored name, so they have no effect.
+        """
         if inputs is None:
             return {}
 
@@ -2812,7 +3221,35 @@ class Agent(
         else:
             raw = {key: value for key, value in vars(inputs).items() if not key.startswith("_")}
 
-        return {Agent._snake_to_camel(key): value for key, value in raw.items() if value is not None}
+        names = {
+            key: Agent._snake_to_camel(key)
+            if Agent._is_catalog_default(inputs, key, value)
+            else Agent._model_input_wire_name(key)
+            for key, value in raw.items()
+        }
+        return {names[key]: value for key, value in raw.items() if value is not None}
+
+    @staticmethod
+    def _is_catalog_default(inputs: Any, key: str, value: Any) -> bool:
+        """Whether *value* is the default the model's catalog entry gave this input."""
+        from .actions import Inputs
+
+        spec = inputs.get(key) if isinstance(inputs, Inputs) else None
+        default = getattr(spec, "_default_value", None)
+        return default is not None and value == default
+
+    # The agent engine reads these three in snake_case only; a camelCase name is dropped there.
+    _SNAKE_CASE_MODEL_INPUTS: ClassVar[Dict[str, str]] = {
+        "topP": "top_p",
+        "topK": "top_k",
+        "maxTokens": "max_tokens",
+    }
+
+    @staticmethod
+    def _model_input_wire_name(name: str) -> str:
+        """The name an agent's model input is sent under: camelCase but for the ones the engine reads in snake_case."""
+        camel = Agent._snake_to_camel(name)
+        return Agent._SNAKE_CASE_MODEL_INPUTS.get(camel, camel)
 
     @staticmethod
     def _snake_to_camel(name: str) -> str:
@@ -2993,7 +3430,7 @@ class Agent(
         from .inspector import Inspector
 
         # Pre-serialize inspectors before to_dict() to avoid dataclass_json issues
-        original_inspectors = self.inspectors
+        serialized_inspectors = self.inspectors
         if self.inspectors:
             serialized_inspectors = []
             for inspector in self.inspectors:
@@ -3003,32 +3440,26 @@ class Agent(
                     serialized_inspectors.append(inspector)
                 else:
                     raise ValueError(f"Inspector must be Inspector or dict, got {type(inspector)}")
-            self.inspectors = serialized_inspectors
 
         # Pre-serialize inspector_targets to strings
-        original_inspector_targets = self.inspector_targets
+        serialized_targets = self.inspector_targets
         if self.inspector_targets:
-            self.inspector_targets = [
+            serialized_targets = [
                 target if isinstance(target, str) else str(target) for target in self.inspector_targets
             ]
 
         # Null out tools and files before to_dict(): dataclass_json would otherwise
         # recurse into Tool/Model/File objects (which raise on their ``context``
         # descriptor). The real payloads are rebuilt from ``self.tools`` /
-        # ``self._original_files`` below.
-        original_tools = self.tools
-        self.tools = []
-        original_files_field = self.files
-        self.files = []
-
-        # Now call to_dict() with inspectors and inspector_targets already serialized
-        payload = self.to_dict()
-
-        # Restore original values
-        self.inspectors = original_inspectors
-        self.inspector_targets = original_inspector_targets
-        self.tools = original_tools
-        self.files = original_files_field
+        # ``self._original_files`` below. The overrides go on a shallow copy, never
+        # on ``self``, so a concurrent reader or a failing to_dict() cannot leave
+        # the agent with emptied fields (BUG-2553).
+        payload = self._serialization_view(
+            inspectors=serialized_inspectors,
+            inspector_targets=serialized_targets,
+            tools=[],
+            files=[],
+        ).to_dict()
 
         # Budget is the single source of truth for the persisted iteration cap.
         # Drop the deprecated standalone ``maxIterations`` and emit the persisted
@@ -3049,6 +3480,11 @@ class Agent(
             # sent, as an explicit empty budget, or a merging backend keeps the
             # old cap. Mirrors ``_files_ever_configured`` below.
             payload["budget"] = {}
+
+        # ``to_dict()`` carries the speed settings that are set. One that was set (or
+        # fetched) and is now None is sent as null: left out, the backend keeps it.
+        for name in getattr(self, "_speed_ever_configured", ()):
+            payload.setdefault(_SPEED_KEYS[name], None)
 
         # Convert {{var}} to {var} in instructions and description for backend compatibility (v1 format)
         # User writes: {{language}} → Backend receives: {language}
@@ -3182,6 +3618,10 @@ class Agent(
         for key, attr in _ENUM_EXEC_PARAMS.items():
             if execution_params.get(key) is not None and not isinstance(execution_params[key], WireValue):
                 execution_params[key] = coerce_enum(execution_params[key], _ENUM_FIELDS[attr], label=attr).value
+        # Only the speed settings the caller passed for this run. The saved ones reach
+        # the engine with the agent; a run value wins over them, so copying this
+        # object's values here would undo a change saved elsewhere.
+        execution_params = run_params_to_wire(execution_params)
 
         # Set default values for execution_params if not provided.
         # No ``maxIterations`` default: the iteration cap now travels inside
@@ -3443,11 +3883,26 @@ class Agent(
         We warn because this mutates the session's ``executionConfig`` for
         every subsequent message in the session, not just this run.
         """
-        from .session import ExecutionConfig
+        from .session import EXECUTION_PARAMS_MAP, ExecutionConfig
 
         provided = {key: kwargs[key] for key in self._SESSION_EXECUTION_OVERRIDES if kwargs.get(key) is not None}
 
         current = ExecutionConfig.coerce(session.execution_config)
+
+        # ``execution_params`` is one field, so ``replace`` below would swap the
+        # stored dict for the run's wholesale and drop every key the run did not
+        # repeat (e.g. outputFormat / expectedOutput). Merge it key by key, the
+        # run winning, with both spellings of a key collapsed to the wire one.
+        # The deprecated ``max_iterations`` is not in the map but is accepted in
+        # both spellings (``to_api_dict`` folds it into the budget), so add it.
+        key_map = {**EXECUTION_PARAMS_MAP, "max_iterations": "maxIterations"}
+        stored_params = current.execution_params if current is not None else None
+        if isinstance(stored_params, dict) and isinstance(provided.get("execution_params"), dict):
+            provided["execution_params"] = {
+                key_map.get(k, k): v
+                for params in (stored_params, provided["execution_params"])
+                for k, v in params.items()
+            }
 
         # Rebuild *from the stored config*, never from an enumerated field list:
         # a hardcoded ``base`` dict omitted ``budget``, so every session run with
@@ -3560,13 +4015,26 @@ class Agent(
         # override for this run, matching the single-shot run path.
         message_tools = self._build_tool_overrides() or None
 
-        user_msg = session.add_message(
-            role="user",
-            content=query,
-            attachments=attachments,
-            files=files,
-            tools=message_tools,
-        )
+        # The message POST is this path's submission, so ``run_retries`` re-sends
+        # it on the same 429/5xx responses ``run()`` re-submits; a transport
+        # error is never re-sent, since the message may have reached the backend.
+        timeout = _caller_timeout_seconds(kwargs)
+        start = time.time()
+
+        def post_message() -> Any:
+            # Like ``_submit_with_retries``: no attempt starts once the caller's
+            # ``timeout`` is spent, so ``run_retries`` cannot multiply it (BUG-1462).
+            if timeout is not None and time.time() - start >= timeout:
+                raise TimeoutError(f"Operation timed out after {timeout} seconds")
+            return session.add_message(
+                role="user",
+                content=query,
+                attachments=attachments,
+                files=files,
+                tools=message_tools,
+            )
+
+        user_msg = self._retry_submission(post_message, kwargs)
         if not user_msg.request_id:
             raise ValueError(
                 f"Backend did not return a requestId on the user message for "
@@ -3618,6 +4086,32 @@ class Agent(
 _dataclass_json_agent_from_dict = Agent.from_dict.__func__
 
 
+def _hydrate_builtin_tools(kvs: Any) -> Any:
+    """Prepare a fetched ``builtinTools`` before dataclasses-json decodes it.
+
+    A scalar is wrapped in a list: the ``List`` decoder runs ahead of ``__init__``,
+    so it would turn a ``"file"`` into ``["f", "i", "l", "e"]`` and ``__setattr__``'s
+    coercion would never see the string. Object entries are decoded leniently
+    (:func:`_hydrate_builtin_entry`): what the backend stored must not fail a read.
+    Returns a copy; the caller's dict is untouched.
+    """
+    if not isinstance(kvs, dict) or kvs.get("builtinTools") is None:
+        return kvs
+    value = kvs["builtinTools"]
+    if isinstance(value, (str, bytes, Mapping)):
+        value = [value]
+    if not isinstance(value, list):
+        return kvs
+    entries: List[Any] = []
+    seen_bash = False
+    for entry in value:
+        entries.append(_hydrate_builtin_entry(entry, after_bash=seen_bash))
+        seen_bash = seen_bash or _builtin_entry_name(entry) == "bash"
+    kvs = dict(kvs)
+    kvs["builtinTools"] = entries
+    return kvs
+
+
 def _decode_graph(value: Any) -> Optional[Graph]:
     """Decode a backend graph leniently: the backend is authoritative for what it stored."""
     return Graph.from_dict(value, strict=False) if value else None
@@ -3642,7 +4136,18 @@ def _agent_from_dict(cls, kvs: Any, *, infer_missing: bool = False) -> "Agent":
     if isinstance(kvs, dict) and not kvs.get("graph") and ("strategy" in kvs or "graphVersion" in kvs):
         # A non-graph agent may still report a strategy or graphVersion; neither applies without a graph.
         kvs = {key: value for key, value in kvs.items() if key not in ("strategy", "graphVersion")}
-    return _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    kvs = _hydrate_builtin_tools(kvs)
+    speed: Dict[str, Any] = {}
+    if isinstance(kvs, dict):
+        for name, key in _SPEED_KEYS.items():
+            stored = kvs.get(key) if kvs.get(key) is not None else kvs.get(name)
+            if stored is not None:
+                speed[name] = setting_from_wire(name, stored)
+        kvs = {key: value for key, value in kvs.items() if key not in _SPEED_KEYS and key not in _SPEED_KEYS.values()}
+    agent = _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    for name, value in speed.items():
+        setattr(agent, name, value)
+    return agent
 
 
 Agent.from_dict = classmethod(_agent_from_dict)
@@ -3707,6 +4212,10 @@ def _agent_to_dict(self: Agent, encode_json: bool = False) -> Dict[str, Any]:
             result["graphVersion"] = self.graph_version
         if self.strategy is not None:
             result["strategy"] = self.strategy.to_dict(validate=False)
+    for name, key in _SPEED_KEYS.items():
+        value = setting_to_wire(name, getattr(self, name, None))
+        if value is not None:
+            result[key] = value
     return result
 
 

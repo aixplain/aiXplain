@@ -201,6 +201,35 @@ class PresignedUrlManager:
             raise FileUploadError(f"File Upload Error: Failed to get pre-signed URL: {e}")
 
 
+# Cap on each S3 error field quoted in an upload failure message.
+_S3_ERROR_FIELD_MAX = 200
+
+
+def _s3_failure_detail(response: requests.Response) -> str:
+    """Return ``HTTP <status>`` plus S3's ``<Code>`` and ``<Message>``, when the body has them.
+
+    The body is searched, not parsed: an HTML error page, an empty body or
+    undecodable bytes must still yield the status rather than a second error.
+    """
+    detail = f"HTTP {response.status_code}"
+    try:
+        content = response.content
+    except Exception:
+        return detail
+    if not isinstance(content, (bytes, bytearray)):
+        return detail
+    text = bytes(content).decode("utf-8", errors="replace")
+    fields = []
+    for tag in ("Code", "Message"):
+        match = re.search(rf"<{tag}>([^<]*)</{tag}>", text)
+        value = match.group(1).strip() if match else ""
+        if value:
+            if len(value) > _S3_ERROR_FIELD_MAX:
+                value = value[:_S3_ERROR_FIELD_MAX] + "..."
+            fields.append(value)
+    return f"{detail}, {': '.join(fields)}" if fields else detail
+
+
 class S3Uploader:
     """Handles S3 file uploads using pre-signed URLs."""
 
@@ -237,12 +266,13 @@ class S3Uploader:
                 response = RequestManager.request_with_retry(
                     "put", presigned_url, headers=headers, data=body, allow_redirects=False
                 )
-
-            if response.status_code != 200:
-                raise FileUploadError("File Uploading Error: Failure on Uploading to S3.")
-
         except Exception as e:
-            raise FileUploadError(f"File Uploading Error: {e}")
+            raise FileUploadError(f"File Uploading Error: {e}") from e
+
+        # Outside the ``try``: wrapping this one again would double the prefix
+        # and drop the status and S3 error code (BUG-2556).
+        if response.status_code != 200:
+            raise FileUploadError(f"File Uploading Error: Failure on Uploading to S3 ({_s3_failure_detail(response)}).")
 
     @classmethod
     def construct_s3_url(cls, presigned_url: str, path: str) -> str:
@@ -381,7 +411,7 @@ class FileUploader:
             url = PresignedUrlManager.get_perm_upload_url(self.backend_url)
             if tags is None:
                 tags = []
-            payload = PresignedUrlManager.build_perm_payload(content_type, file_path, tags, license)
+            payload = PresignedUrlManager.build_perm_payload(content_type, os.path.basename(file_path), tags, license)
 
         response_data = PresignedUrlManager.request_presigned_url(url, payload, self.api_key)
 

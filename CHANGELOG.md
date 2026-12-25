@@ -15,10 +15,9 @@ agent.save()
 ```
 
 It is sent on the agent's tool entry when the agent is saved; unset, the
-platform's default for that tool applies. Applying the value depends on
-platform-backend storing it and passing it to the agent runtime (ENG-3903).
-Until it does, saving the agent (create or update) warns that the platform did not
-store the timeout.
+platform's default for that tool applies. The value takes effect only where the
+platform stores it (ENG-3903) and the agent engine applies it (ENG-3817). On a
+platform that does not store it, saving the agent (create or update) warns.
 
 - Any real number of seconds is accepted (`int`, `float`, `Fraction`, `Decimal`).
   A value that is not a positive, finite number raises `ValidationError` from
@@ -38,6 +37,43 @@ store the timeout.
   next save fail.
 - It is a different setting from `run(timeout=...)`, which bounds how long a direct
   call waits for its result, and from `RLM.timeout`; both are unchanged.
+
+### Added: speed settings on an agent
+
+- `aix.Agent` has `effort_policy`, `thinking_deadline_seconds`,
+  `after_tool_thinking_deadline_seconds`, `tool_result_max_chars`,
+  `tool_result_max_chars_by_tool`, `tool_overrides`, `tool_result_trim` and
+  `skill_judge`. They are saved with the agent, loaded back, duplicated, and used
+  by every later run. A setting left unset is not sent.
+- Each takes a dataclass (`EffortPolicy`, `EffortRouter`, `ToolOverride`,
+  `ToolResultTrim`, `SkillJudge`) or a plain dict in snake_case or camelCase. An
+  unknown key raises a `ValidationError` (a `ValueError`) that names it. Tool names
+  used as keys are sent as written.
+- A run uses the settings saved on the platform, not the values the local object
+  holds, so save before you run. One run, or a session, can override each but
+  `skill_judge` through `execution_params`, and sends only what it passes there. `effort_policy=False`, `tool_result_trim=False` and a deadline
+  of `0` turn a saved setting off for that run.
+- The two thinking deadlines act on `agent.run()` and on streamed runs. A call
+  dropped at a deadline is still billed by the provider but is not in the run's usage.
+- Needs a backend and an agent engine with these settings. An agent loaded from an
+  older backend has them all as `None`.
+
+### Fixed: model inputs `top_p`, `top_k` and `max_tokens` on an agent's model
+
+- Set through a `Model` (`llm.inputs.top_p = 0.9`), these three were sent as `topP`,
+  `topK` and `maxTokens`, names the agent engine does not read, so they had no
+  effect. A value that differs from the model's catalog default is now sent in
+  snake_case. A value equal to the catalog default, set explicitly or restored by
+  `reset()`, is sent as before and still has no effect, so an agent you did not
+  touch runs the same.
+- **Behaviour change.** A `top_p` or `top_k` set on an agent's model earlier, which
+  had no effect, now applies: on the next run of that object, which sends its
+  model's inputs, and on every run once the agent is saved again. The agent's
+  answers can change. Some providers refuse `temperature` and `top_p` together: a save or run
+  that used to work can then fail. Check the model's inputs before you save an
+  agent that has them.
+- `llm.inputs.max_tokens` still has no effect on `agent.run()`, which sends the
+  agent's own limit: set `agent.max_tokens` instead.
 
 ### Security: key handling, attachments, skill downloads and telemetry (BUG-948)
 

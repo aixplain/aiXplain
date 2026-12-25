@@ -2494,6 +2494,7 @@ class RunnableResourceMixin(BaseMixin, Generic[RunParamsT, ResultT]):
             "requestId": response.get("requestId"),
             "usage": response.get("usage"),
             "asset": response.get("asset"),
+            "progress": response.get("progress"),
         }
         # An agent run's structured error; only forwarded when sent so the default stays None.
         if response.get("errorDetails") is not None:
