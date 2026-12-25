@@ -17,6 +17,7 @@ import pytest
 
 from aixplain import Session, SessionMessage, SessionStatus
 from aixplain import APIError
+from aixplain.v2.agent import _step_unit_names
 
 
 # ---------------------------------------------------------------------------
@@ -305,3 +306,67 @@ class TestSessionErrors:
 
         with pytest.raises(APIError, match="assistant"):
             session.react(msg.id, "LIKE")
+
+
+@pytest.mark.skipif(
+    "dev" not in os.getenv("BACKEND_URL", "").lower(),
+    reason="background job wake delivery is available on the dev backend",
+)
+def test_background_job_wakes_session_and_streams_reply(client, resource_tracker):
+    """A bash job can outlive its turn and its completion arrives as a session event."""
+    agent = client.Agent(
+        name=f"Background Jobs E2E {uuid.uuid4().hex[:8]}",
+        description="Temporary agent for background job delivery testing",
+        instructions=(
+            "Use the bash tool when asked to start work. If asked to launch a background job, "
+            "start it with run_in_background=true, report its job id, and finish the turn without waiting. "
+            "When asked, explicitly use _list_jobs, _check_job, _wait_job, and _stop_job."
+        ),
+        builtin_tools=["bash"],
+    )
+    agent.save()
+    resource_tracker.append(agent)
+    session = _make_session(client, agent, resource_tracker, name="Background Jobs E2E")
+
+    response = agent.run(
+        "Use bash to run `sleep 8; printf 'background-job-e2e-complete\\n'` as a background job. "
+        "Do not wait for it or check its status; tell me the job id and finish this turn. Do not claim it completed.",
+        session=session,
+    )
+    assert response.status == "SUCCESS", f"Initial agent turn failed: {response.status}"
+
+    event = next(session.background_events())
+    assert event.role == "assistant"
+    assert event.origin == "background_wake"
+    assert "background-job-e2e-complete" in event.content
+    persisted = {message.id: message for message in session.messages()}
+    assert persisted[event.id].origin == "background_wake"
+
+    replay = next(session.background_events(after_sequence=event.sequence - 1))
+    assert replay.id == event.id
+    assert replay.sequence == event.sequence
+
+    checked = agent.run(
+        "Use _list_jobs, then use _check_job on the job I started in the previous turn. "
+        "Report its final status and output.",
+        session=session,
+    )
+    assert checked.status == "SUCCESS", f"Cross-turn job check failed: {checked.status}"
+    checked_tools = _step_unit_names(checked.data.steps)
+    assert {"_list_jobs", "_check_job"} <= checked_tools
+
+    waited = agent.run(
+        "Start `sleep 2; printf 'waited-job-e2e-complete\\n'` as a background job. "
+        "Then use _wait_job on that job and report its final status.",
+        session=session,
+    )
+    assert waited.status == "SUCCESS", f"Waiting for a job failed: {waited.status}"
+    assert "_wait_job" in _step_unit_names(waited.data.steps)
+
+    stopped = agent.run(
+        "Start `sleep 120; printf 'stopped-job-e2e\\n'` as a background job. "
+        "Then use _stop_job on that job and report its final status.",
+        session=session,
+    )
+    assert stopped.status == "SUCCESS", f"Stopping a job failed: {stopped.status}"
+    assert "_stop_job" in _step_unit_names(stopped.data.steps)

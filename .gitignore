@@ -31,7 +31,8 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
-notebooks/
+notebooks/*
+!notebooks/background_jobs_tutorial.ipynb
 scripts/
 .claude/
 .cursor/

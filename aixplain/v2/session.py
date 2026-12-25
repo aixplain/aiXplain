@@ -1,5 +1,6 @@
 """Session module for aiXplain v2 SDK."""
 
+import json
 import os
 import sys
 import logging
@@ -9,7 +10,7 @@ from contextvars import ContextVar
 import warnings
 from dataclasses import dataclass, field, InitVar
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING
 from typing_extensions import TypedDict
 from pathlib import Path
 
@@ -510,6 +511,7 @@ class SessionMessage:
     content: str = ""
     sequence: int = 0
     request_id: Optional[str] = field(default=None, metadata=config(field_name="requestId"))
+    origin: Optional[str] = None
     reaction: Optional[str] = None
     attachments: Optional[List[SessionMessageAttachment]] = None
     created_at: str = field(default="", metadata=config(field_name="createdAt"))
@@ -1097,6 +1099,59 @@ class Session(
             messages,
             key=lambda message: (message.sequence is None, message.sequence if message.sequence is not None else 0),
         )
+
+    def background_events(self, after_sequence: int = 0) -> Iterator[SessionMessage]:
+        """Stream assistant messages delivered after background work completes.
+
+        The stream replays committed background replies newer than
+        ``after_sequence`` and then stays open for new replies. Save the
+        ``sequence`` of each yielded message to resume without duplicates.
+
+        Args:
+            after_sequence: Resume after this message sequence. Use ``0`` to
+                receive all retained background replies.
+
+        Yields:
+            SessionMessage: A committed assistant message with
+                ``origin == "background_wake"``.
+
+        Raises:
+            ValueError: If ``after_sequence`` is negative.
+            APIError: If the stream request fails.
+            ResourceError: If an event cannot be decoded as a session message.
+        """
+        if after_sequence < 0:
+            raise ValueError(f"after_sequence must be >= 0, got {after_sequence}")
+        self._ensure_valid_state()
+        path = f"{self.RESOURCE_PATH}/{self.encoded_id}/messages/background-events"
+        response = self.context.client.request_stream("GET", path, params={"afterSequence": after_sequence})
+
+        def events() -> Iterator[SessionMessage]:
+            data_lines: List[str] = []
+
+            def decode_event() -> SessionMessage:
+                try:
+                    payload = json.loads("\n".join(data_lines))
+                    return _deserialize(SessionMessage, payload, "background session message")
+                except (TypeError, ValueError) as exc:
+                    raise ResourceError(f"Invalid background event for session '{self.id}': {exc}") from exc
+
+            try:
+                for raw_line in response.iter_lines(decode_unicode=False):
+                    line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else str(raw_line or "")
+                    if not line:
+                        if data_lines:
+                            yield decode_event()
+                            data_lines.clear()
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    yield decode_event()
+            finally:
+                response.close()
+
+        return events()
 
     def add_message(
         self,
