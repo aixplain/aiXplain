@@ -82,6 +82,59 @@ def test_constructor_rejects_invalid_source(aix, source):
         aix.File(source)
 
 
+LOCAL_PATH_SOURCES = [
+    r"C:\tmp\a.txt",
+    "C:/tmp/a.txt",
+    "c:/tmp/a.txt",
+    r"\\server\share\a.txt",
+    "relative/a.txt",
+]
+
+
+@pytest.mark.parametrize("source", LOCAL_PATH_SOURCES)
+def test_constructor_treats_drive_letter_unc_and_relative_paths_as_local(aix, source):
+    """A Windows drive letter is not a URL scheme: these sources take the local-path branch on any OS."""
+    with (
+        patch.object(Path, "exists", return_value=True),
+        patch.object(Path, "is_dir", return_value=False),
+        patch.object(Path, "is_file", return_value=False),
+    ):
+        document = aix.File(source)
+
+    assert document.source == str(Path(source))
+    assert document.file_type == FileType.FILE
+    assert document.name
+
+
+@pytest.mark.parametrize("source", LOCAL_PATH_SOURCES)
+def test_local_source_yields_drive_letter_unc_and_relative_paths(aix, source):
+    """save()/add_file()/content replacement share _local_source, which must not reject a drive letter either."""
+    document = aix.File(id="file-1", name="a.txt", fileType="file")
+    with patch.object(Path, "exists", return_value=True), patch("aixplain.v2.file.safe_get") as fetch:
+        with document._local_source(source) as local_path:
+            assert local_path == str(Path(source))
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["ftp://files.test/report.pdf", "file:///tmp/a.txt", "ab://host/x"])
+def test_unsupported_url_schemes_are_still_rejected(aix, source):
+    """Only single-letter schemes are drive letters; every other non-HTTP scheme is still refused."""
+    with pytest.raises(ValidationError, match="Unsupported File URL scheme"):
+        aix.File(source)
+    document = aix.File(id="file-1", name="a.txt", fileType="file")
+    with pytest.raises(ValidationError, match="Unsupported File URL scheme"):
+        with document._local_source(source):
+            pass
+
+
+def test_https_source_is_still_a_url(aix):
+    """An HTTPS source stays a URL source and is not looked up on disk."""
+    with patch.object(Path, "exists", side_effect=AssertionError("URL looked up on disk")):
+        document = aix.File("https://host/x.csv")
+    assert document.name == "x.csv"
+    assert document.file_type == FileType.FILE
+
+
 def test_constructor_requires_a_source_name_or_id(aix):
     """A File with nothing to upload and nothing to address is rejected before any request."""
     with pytest.raises(ValidationError, match="requires a source, name, or backend ID"):

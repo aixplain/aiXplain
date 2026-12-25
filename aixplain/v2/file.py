@@ -28,7 +28,7 @@ from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from typing_extensions import NotRequired
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import ParseResult, quote, unquote, urlparse
 
 import requests
 from dataclasses_json import config, dataclass_json
@@ -196,10 +196,8 @@ class File(
         return coerce_enum(value or Privacy.PRIVATE.value, Privacy, label="privacy")
 
     def _validate_and_infer_source(self, explicit_name: Optional[str]) -> None:
-        parsed = urlparse(self.source or "")
-        if parsed.scheme:
-            if parsed.scheme not in {"http", "https"}:
-                raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+        parsed = _parse_url_source(self.source or "")
+        if parsed is not None:
             inferred = unquote(Path(parsed.path.rstrip("/")).name)
             if not explicit_name and not inferred:
                 raise ValidationError("Could not infer a File name from the URL")
@@ -459,12 +457,10 @@ class File(
 
     @contextmanager
     def _local_source(self, source: str, *, replacing: bool = False) -> Iterator[str]:
-        parsed = urlparse(source)
-        if parsed.scheme and parsed.scheme not in {"http", "https"}:
-            raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+        parsed = _parse_url_source(source)
         temporary_path: Optional[str] = None
         try:
-            if parsed.scheme in {"http", "https"}:
+            if parsed is not None:
                 suffix = Path(parsed.path).suffix
                 # ``source`` is caller-supplied and its body is uploaded to the
                 # platform, so it is the same SSRF sink as the remote-code fetch
@@ -851,6 +847,23 @@ class File(
         finally:
             temporary.unlink(missing_ok=True)
         return str(target)
+
+
+def _parse_url_source(source: str) -> Optional[ParseResult]:
+    """Return the parsed URL for an HTTP(S) source, or None for a local path.
+
+    A single-letter scheme is a Windows drive letter (``C:/data/a.txt`` parses
+    with scheme ``c``), so it is a local path, not a URL.
+
+    Raises:
+        ValidationError: If the source has any other non-HTTP(S) scheme.
+    """
+    parsed = urlparse(source)
+    if not parsed.scheme or len(parsed.scheme) == 1:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        raise ValidationError(f"Unsupported File URL scheme: {parsed.scheme}")
+    return parsed
 
 
 def _declared_length(response: Any) -> Optional[int]:
