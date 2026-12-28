@@ -102,7 +102,15 @@ def test_background_events_parses_multiline_and_trailing_event_and_request():
     ctx = _make_mock_context()
     response = _background_response(
         _background_event_lines(
-            [": keep-alive", "", "event: message", 'data: {"id":"msg_1",', 'data: "sequence":1,"role":"assistant",', 'data: "content":"hello"}', ""],
+            [
+                ": keep-alive",
+                "",
+                "event: message",
+                'data: {"id":"msg_1",',
+                'data: "sequence":1,"role":"assistant",',
+                'data: "content":"hello"}',
+                "",
+            ],
             ['data: {"id":"msg_2","sequence":2,"role":"assistant","content":"last"}'],
         )
     )
@@ -154,7 +162,7 @@ def test_background_events_skips_non_message_frames_and_raises_error_event():
     response = _background_response(
         _background_event_lines(
             ['data: {"heartbeat":true}', ""],
-            ['event: error', 'data: {"error":"worker failed"}', ""],
+            ["event: error", 'data: {"error":"worker failed"}', ""],
         )
     )
     ctx.client.request_stream.return_value = response
