@@ -1105,7 +1105,8 @@ class Session(
 
         The stream replays committed background replies newer than
         ``after_sequence`` and then stays open for new replies. Save the
-        ``sequence`` of each yielded message to resume without duplicates.
+        ``sequence`` of each yielded message to resume without duplicates. If
+        the transport fails, reconnect with the last handled sequence.
 
         Args:
             after_sequence: Resume after this message sequence. Use ``0`` to
@@ -1120,34 +1121,56 @@ class Session(
             APIError: If the stream request fails.
             ResourceError: If an event cannot be decoded as a session message.
         """
-        if after_sequence < 0:
+        if not isinstance(after_sequence, int) or isinstance(after_sequence, bool) or after_sequence < 0:
             raise ValueError(f"after_sequence must be >= 0, got {after_sequence}")
         self._ensure_valid_state()
         path = f"{self.RESOURCE_PATH}/{self.encoded_id}/messages/background-events"
-        response = self.context.client.request_stream("GET", path, params={"afterSequence": after_sequence})
 
         def events() -> Iterator[SessionMessage]:
+            response = self.context.client.request_stream("GET", path, params={"afterSequence": after_sequence})
             data_lines: List[str] = []
+            event_type = "message"
 
-            def decode_event() -> SessionMessage:
+            def decode_event() -> Optional[SessionMessage]:
+                nonlocal event_type
                 try:
                     payload = json.loads("\n".join(data_lines))
+                    if event_type == "error":
+                        raise ResourceError(f"Background event error for session '{self.id}': {payload}")
+                    if not isinstance(payload, dict) or not {"id", "sequence"}.issubset(payload):
+                        return None
                     return _deserialize(SessionMessage, payload, "background session message")
+                except ResourceError:
+                    raise
                 except (TypeError, ValueError) as exc:
                     raise ResourceError(f"Invalid background event for session '{self.id}': {exc}") from exc
+                finally:
+                    event_type = "message"
 
             try:
                 for raw_line in response.iter_lines(decode_unicode=False):
-                    line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else str(raw_line or "")
+                    line = (
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, bytes)
+                        else str(raw_line or "")
+                    )
                     if not line:
                         if data_lines:
-                            yield decode_event()
+                            message = decode_event()
+                            if message is not None:
+                                yield message
                             data_lines.clear()
+                        event_type = "message"
+                        continue
+                    if line.startswith("event:"):
+                        event_type = line[6:].strip()
                         continue
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
                 if data_lines:
-                    yield decode_event()
+                    message = decode_event()
+                    if message is not None:
+                        yield message
             finally:
                 response.close()
 
