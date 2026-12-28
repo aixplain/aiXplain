@@ -110,8 +110,36 @@ fetched.save()
 autocompletion, but the field takes plain strings and the SDK never validates
 them — a toolkit the worker does not know, or one turned off for the deployment,
 is dropped at run time with an `AgentWarning` on the run result (`result.warnings`)
-rather than rejected here. `bash` is accepted by the API but is currently
-disabled in every environment.
+rather than rejected here.
+
+#### Bash needs a team grant
+
+Bash runs shell commands, so it needs a grant for the agent's team. aiXplain
+support enables it for a team. Without the grant, a save that adds `bash` fails
+with HTTP 403:
+
+```python
+from aixplain.v2 import ResourceError
+
+try:
+    fetched.save()
+except ResourceError as error:
+    print(error.status_code)  # 403
+    print(error)
+# Failed to save agent 'Workspace agent': Your team cannot create agents with bash.
+# Ask aiXplain support to enable bash for your team. To save the agent without bash,
+# remove 'bash' from builtin_tools. (err.agent_bash_team_not_granted)
+```
+
+`agent.duplicate()` of an agent with bash fails in the same way. The grant
+belongs to the team that owns the agent, not to the user who runs it:
+
+| Case | Result |
+|---|---|
+| The team has the grant | The save works. Runs can use `run_command`. |
+| The team has no grant, and the save adds bash | The save fails with HTTP 403. |
+| The team has no grant, and the agent already had bash | The save works. Runs skip bash and say so in `result.warnings`. |
+| The agent moves to another team | Runs use the grant of the new team. |
 
 There is no `include`. Python sees the workspace exactly when both `file` and
 `python` are enabled; the worker infers that rather than exposing a knob.

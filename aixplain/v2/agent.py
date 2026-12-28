@@ -970,6 +970,11 @@ class BashToolkit:
 
     The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 200000}``.
     With no option set, the entry is sent as the plain name ``"bash"``.
+
+    Bash needs a grant for the agent's team. aiXplain support enables it. Without the
+    grant, ``save()`` refuses to add bash to an agent (``ResourceError``, status 403,
+    ``err.agent_bash_team_not_granted``). An agent that already has bash still saves,
+    but its runs skip bash and say so in ``result.warnings``.
     """
 
     # ``toolkit`` comes first so the wire object reads ``{"toolkit": "bash", ...}``.
@@ -1153,6 +1158,39 @@ def _encode_builtin_tools(value: Optional[List[Any]]) -> Optional[List[Any]]:
     return wire
 
 
+#: The backend refuses a save that adds ``bash`` to an agent whose team has no bash
+#: grant (the team feature ``agent_bash``) with HTTP 403 and this code.
+_BASH_NOT_GRANTED_CODE = "err.agent_bash_team_not_granted"
+#: Shown when the 403 body carries only the code and no readable text.
+_BASH_NOT_GRANTED_TEXT = "Your team cannot create agents with bash. Ask aiXplain support to enable bash for your team."
+
+
+def _bash_not_granted_error(error: BaseException, action: str, hint: str = "") -> Optional[ResourceError]:
+    """Return a clear ``ResourceError`` for the backend's bash team-grant refusal, or ``None``.
+
+    The code can come in ``message``, ``code`` or ``error``. The readable text comes from
+    ``detail``, or from ``message`` when that is not the code. ``status_code`` and
+    ``response_data`` are kept, so code that reads them sees the same values as before.
+    """
+    data = getattr(error, "response_data", None)
+    if getattr(error, "status_code", None) != 403 or not isinstance(data, dict):
+        return None
+    if _BASH_NOT_GRANTED_CODE not in [data.get(key) for key in ("message", "code", "error")]:
+        return None
+    text = next(
+        (
+            value.strip()
+            for value in (data.get("detail"), data.get("message"))
+            if isinstance(value, str) and value.strip() and not value.startswith("err.")
+        ),
+        _BASH_NOT_GRANTED_TEXT,
+    )
+    refusal = ResourceError(f"Failed to {action}: {text}{hint} ({_BASH_NOT_GRANTED_CODE})")
+    refusal.status_code = 403
+    refusal.response_data = data
+    return refusal
+
+
 def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
     """Decode one fetched ``builtinTools`` entry without raising.
 
@@ -1278,7 +1316,8 @@ class Agent(
 
     # Built-in worker toolkits enabled for this agent (``file`` / ``python`` /
     # ``bash``). Names are forwarded unchecked: the worker validates and gates, not
-    # the SDK. ``BashToolkit`` (or its dict form) sets bash's shell options.
+    # the SDK. ``BashToolkit`` (or its dict form) sets bash's shell options. Bash also
+    # needs the team grant: the backend refuses a save that adds it without one.
     # ``None`` is omitted from the payload, so ``[]`` is how a caller clears them.
     builtin_tools: Optional[List[BuiltinToolEntry]] = field(
         default=None,
@@ -2386,7 +2425,10 @@ class Agent(
             Agent: The saved agent instance
 
         Raises:
-            ResourceError: If the agent has been deleted.
+            ResourceError: If the agent has been deleted, or the platform refuses the save.
+                A save that adds ``bash`` to ``builtin_tools`` needs the bash grant on the
+                agent's team. Without it the error has ``status_code`` 403 and names
+                ``err.agent_bash_team_not_granted``.
             ValidationError: If an enum attribute shortcut has an unknown value, or a
                 ``builtin_tools`` entry or a tool's ``timeout`` is invalid.
             ValueError: If child components are not saved and save_subcomponents is False
@@ -2445,8 +2487,15 @@ class Agent(
         previous_status = self.status
         try:
             saved_agent = super().save(*args, **kwargs)
-        except BaseException:
+        except BaseException as error:
             self.status = previous_status
+            refusal = _bash_not_granted_error(
+                error,
+                f"save agent {self.name!r}",
+                hint=" To save the agent without bash, remove 'bash' from builtin_tools.",
+            )
+            if refusal is not None:
+                raise refusal from error
             raise
 
         # The platform's copy of the tools: a create parses the response into
@@ -2782,7 +2831,9 @@ class Agent(
             Agent: The newly created duplicate agent.
 
         Raises:
-            ResourceError: If the duplication request fails.
+            ResourceError: If the duplication request fails. A duplicate of an agent with
+                ``bash`` needs the bash grant on the team. Without it the error has
+                ``status_code`` 403 and names ``err.agent_bash_team_not_granted``.
         """
         from .resource import _flatten_asset_info
 
@@ -2792,7 +2843,13 @@ class Agent(
         if name is not None:
             payload["name"] = name
 
-        response_data = self._action(method="post", action_paths=["duplicate"], json=payload)
+        try:
+            response_data = self._action(method="post", action_paths=["duplicate"], json=payload)
+        except Exception as error:
+            refusal = _bash_not_granted_error(error, f"duplicate agent {self.name!r}")
+            if refusal is not None:
+                raise refusal from error
+            raise
 
         response_data = _flatten_asset_info(dict(response_data)) if isinstance(response_data, dict) else response_data
 
