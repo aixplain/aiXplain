@@ -362,7 +362,10 @@ class AttachmentType(str, Enum):
 
 
 class BuiltinToolkit(str, Enum):
-    """Built-in worker toolkits for ``Agent.builtin_tools``, which takes plain strings too."""
+    """Built-in worker toolkits for ``Agent.builtin_tools``, which takes plain strings too.
+
+    ``BASH`` needs a grant for the agent's team. Without it, a save that adds bash fails with HTTP 403.
+    """
 
     FILE = "file"
     PYTHON = "python"

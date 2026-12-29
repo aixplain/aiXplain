@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed: bash needs a team grant, and the refusal is clear
+
+The platform now allows bash per team, not per agent. A save that adds `bash` to
+`builtin_tools`, for a team without the bash grant, fails with HTTP 403 and the code
+`err.agent_bash_team_not_granted`. `agent.save()` and `agent.duplicate()` now raise a
+`ResourceError` that names the agent, says how to get the grant, and keeps
+`status_code` 403 and `response_data`. Before, the error showed only the code. An agent
+that already has bash still saves. Its runs skip bash, with a warning, until its team
+gets the grant.
+
 ### Added: `run_async(session=...)`
 
 `agent.run_async(query, session=...)` posts the message to the session and returns at

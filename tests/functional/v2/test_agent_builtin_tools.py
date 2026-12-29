@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from aixplain.v2 import ResourceError
 from aixplain.v2.agent import _step_unit_names
 
 pytestmark = pytest.mark.skip(
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.skip(
 #: Tool names the worker reports as a step's unit when a toolkit is used.
 BUILTIN_STEP_TOOLS = {"read_file", "list_directory", "glob", "grep", "write_file", "edit_file", "run_python"}
 
-BASH_GATED_WARNING = "Built-in toolkit 'bash' is not enabled on this worker"
+BASH_NOT_GRANTED_CODE = "err.agent_bash_team_not_granted"
 
 READ_AFTER_WRITE_TIMEOUT_S = 8.0
 
@@ -101,22 +102,25 @@ def test_builtin_toolkits_can_be_changed_on_a_saved_agent(client, resource_track
     assert _get_when_builtin_tools_match(client, agent.id, []).builtin_tools in (None, [])
 
 
-def test_a_gated_toolkit_is_dropped_with_a_warning_on_the_run_result(client, resource_tracker):
-    """`bash` is disabled on every worker: the run succeeds and says why bash is missing."""
+def test_adding_bash_without_the_team_grant_raises_a_clear_403(client, resource_tracker):
+    """Bash needs the team grant (``agent_bash``). A team without it cannot save an agent with bash.
+
+    Run it with a key of a team without the grant. For a team with the grant, the save works
+    and the test skips.
+    """
     agent = client.Agent(
-        name=f"builtin-toolkit-gated-{int(time.time())}",
-        description="Temporary agent for built-in toolkit gating",
+        name=f"builtin-toolkit-bash-grant-{int(time.time())}",
+        description="Temporary agent for the bash team grant",
         instructions="Answer briefly.",
         builtin_tools=["python", "bash"],
     )
-    agent.save()
+    try:
+        agent.save()
+    except ResourceError as error:
+        assert error.status_code == 403, error
+        assert BASH_NOT_GRANTED_CODE in str(error)
+        assert "Ask aiXplain support to enable bash for your team." in str(error)
+        assert agent.id is None
+        return
     resource_tracker.append(agent)
-
-    # Running a lagged definition could omit bash entirely and fail for the wrong reason.
-    fetched = _get_when_builtin_tools_match(client, agent.id, ["python", "bash"])
-    assert sorted(fetched.builtin_tools or []) == ["bash", "python"]
-
-    response = agent.run("Reply with the single word: ok")
-
-    assert response.status == "SUCCESS", f"Agent execution failed: {response.status}"
-    assert any(BASH_GATED_WARNING in (warning.message or "") for warning in response.warnings), response.warnings
+    pytest.skip("ENG-4070: the team of this API key has the bash grant, so the save worked.")
