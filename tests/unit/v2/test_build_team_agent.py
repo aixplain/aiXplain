@@ -58,6 +58,14 @@ def test_task_dependency_on_a_task_object_resolves_to_its_name():
     assert saved_tasks[0]["dependencies"] == ["Test Task 2"]
     assert saved_tasks[0]["description"] == "Test Task Description"
     assert saved_tasks[0]["expectedOutput"] == "Test Task Output"
+    assert agent.build_run_payload(tasks=[summarize, gather.to_dict()])["tasks"] == saved_tasks
+
+
+def test_run_distinguishes_empty_tasks_from_no_override():
+    agent = Agent.from_dict(TEAM_PAYLOAD)
+
+    assert agent.build_run_payload(tasks=[])["tasks"] == []
+    assert "tasks" not in agent.build_run_payload(tasks=None)
 
 
 def test_team_save_payload_serializes_agents_as_objects():
