@@ -87,6 +87,92 @@ SAMPLE_MESSAGE_DICT = {
 }
 
 
+def _background_event_lines(*events):
+    """Encode SSE event blocks as byte lines for the stream parser."""
+    return [line.encode("utf-8") for event in events for line in event]
+
+
+def _background_response(lines):
+    response = Mock()
+    response.iter_lines.return_value = iter(lines)
+    return response
+
+
+def test_background_events_parses_multiline_and_trailing_event_and_request():
+    ctx = _make_mock_context()
+    response = _background_response(
+        _background_event_lines(
+            [
+                ": keep-alive",
+                "",
+                "event: message",
+                'data: {"id":"msg_1",',
+                'data: "sequence":1,"role":"assistant",',
+                'data: "content":"hello"}',
+                "",
+            ],
+            ['data: {"id":"msg_2","sequence":2,"role":"assistant","content":"last"}'],
+        )
+    )
+    ctx.client.request_stream.return_value = response
+    session = _bound_session_class(ctx)(id="sess_001", agent_id="agent_99")
+
+    stream = session.background_events(after_sequence=4)
+    ctx.client.request_stream.assert_not_called()
+    messages = list(stream)
+
+    ctx.client.request_stream.assert_called_once_with(
+        "GET", "v1/sessions/sess_001/messages/background-events", params={"afterSequence": 4}
+    )
+    assert [(message.id, message.sequence, message.content) for message in messages] == [
+        ("msg_1", 1, "hello"),
+        ("msg_2", 2, "last"),
+    ]
+    response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("value", [-1, None, "5", True])
+def test_background_events_rejects_invalid_after_sequence(value):
+    session = _bound_session_class()(id="sess_001", agent_id="agent_99")
+
+    with pytest.raises(ValueError, match="after_sequence"):
+        session.background_events(after_sequence=value)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [b"data: {bad json", b""],
+        [b"data: \xff", b""],
+    ],
+)
+def test_background_events_wraps_invalid_payloads(lines):
+    ctx = _make_mock_context()
+    response = _background_response(lines)
+    ctx.client.request_stream.return_value = response
+    session = _bound_session_class(ctx)(id="sess_001", agent_id="agent_99")
+
+    with pytest.raises(ResourceError, match="Invalid background event"):
+        list(session.background_events())
+    response.close.assert_called_once()
+
+
+def test_background_events_skips_non_message_frames_and_raises_error_event():
+    ctx = _make_mock_context()
+    response = _background_response(
+        _background_event_lines(
+            ['data: {"heartbeat":true}', ""],
+            ["event: error", 'data: {"error":"worker failed"}', ""],
+        )
+    )
+    ctx.client.request_stream.return_value = response
+    session = _bound_session_class(ctx)(id="sess_001", agent_id="agent_99")
+
+    with pytest.raises(ResourceError, match="worker failed"):
+        list(session.background_events())
+    response.close.assert_called_once()
+
+
 # =========================================================================
 # Enum tests
 # =========================================================================
