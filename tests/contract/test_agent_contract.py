@@ -65,6 +65,22 @@ def test_successful_run_is_polled_to_its_answer(aix, platform: PlatformStub) -> 
     assert len(platform.sent("POST", "/run")) == 1
 
 
+def test_agent_run_serializes_task_overrides(aix, platform: PlatformStub) -> None:
+    _serve_run(platform, "backend/agent-poll-success")
+    task = aix.Agent.Task(name="lookup", instructions="Find the capital", expected_output="A city")
+    raw = {"name": "answer", "description": "Reply", "expectedOutput": "A sentence", "dependencies": ["lookup"]}
+    tasks = [task, raw]
+
+    aix.Agent.get(AGENT_ID).run("What is the capital of France?", tasks=tasks, show_progress=False)
+
+    [request] = platform.sent("POST", "/run")
+    assert request.json()["tasks"] == [
+        {"name": "lookup", "description": "Find the capital", "expectedOutput": "A city", "dependencies": []},
+        raw,
+    ]
+    assert tasks[0] is task
+
+
 def test_truncated_run_reports_its_diagnostic_code(aix, platform: PlatformStub) -> None:
     # #983: the agents service nests non-fatal codes under data (and its
     # executionStats), never at the top level of the poll body.

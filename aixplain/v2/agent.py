@@ -3823,6 +3823,10 @@ class Agent(
             payload["attachments"] = resolve_attachments(
                 self.context, attachments, files, error_label=f"agent '{self.id}'"
             )
+        tasks = kwargs.pop("tasks", None)
+        if tasks is not None:
+            payload["tasks"] = [task.to_dict() if isinstance(task, Task) else task for task in tasks]
+
         # Translate remaining snake_case kwargs to camelCase for the API
         for key, value in kwargs.items():
             if value is not None:
