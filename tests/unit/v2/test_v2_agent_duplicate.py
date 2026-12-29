@@ -96,6 +96,35 @@ class TestAgentDuplicate:
         call_args = agent.context.client.request.call_args
         assert call_args[1]["json"]["cloneSubagents"] is True
 
+    @pytest.mark.parametrize(
+        ("args", "payload"),
+        [
+            ((True,), {"cloneSubagents": True}),
+            ((False, "Copy"), {"cloneSubagents": False, "name": "Copy"}),
+        ],
+    )
+    def test_duplicate_returns_the_created_copy_for_positional_arguments(self, args, payload):
+        agent = _make_agent()
+        agent.context.client.request.return_value = DUPLICATE_RESPONSE
+
+        duplicated = agent.duplicate(*args)
+
+        agent.context.client.request.assert_called_once()
+        assert agent.context.client.request.call_args.kwargs["json"] == payload
+        assert duplicated.id == DUPLICATE_RESPONSE["id"]
+        assert duplicated.status == AssetStatus.DRAFT
+
+    def test_duplicate_positional_argument_preserves_the_original_error(self):
+        agent = _make_agent()
+        error = ResourceError("Copy failed")
+        agent.context.client.request.side_effect = error
+
+        with pytest.raises(ResourceError) as raised:
+            agent.duplicate(True)
+
+        assert raised.value is error
+        agent.context.client.request.assert_called_once()
+
     def test_duplicate_with_custom_name(self):
         agent = _make_agent()
         custom_response = {**DUPLICATE_RESPONSE, "name": "My Custom Agent"}

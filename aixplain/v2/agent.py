@@ -2754,7 +2754,7 @@ class Agent(
 
         return None
 
-    def after_duplicate(self, result: Union["Agent", Exception], **kwargs: Any) -> Optional["Agent"]:
+    def after_duplicate(self, result: Union["Agent", Exception], *args: Any, **kwargs: Any) -> Optional["Agent"]:
         """Callback called after the agent is duplicated.
 
         Sets the duplicated agent's status to DRAFT.
