@@ -77,7 +77,11 @@ print([t.path for t in page.results])
 
 ## Search the marketplace from the SDK
 
-`aix.Tool.search(...)`, `aix.Model.search(...)` and `aix.Integration.search(...)` all return a `Page` with `.results`, `.total`, `.page_number`, `.page_total`, `.skipped` (item access — `page["results"]` — also works). **Always search before saying something isn't available, and before hardcoding an ID.** Asset names can be concatenated (e.g. "Googledrive") — normalize before comparing.
+> If the `marketplace-search` MCP tools are available in this session, they are the faster path for browsing the catalog; otherwise use `aix.Tool.search()` / `aix.Integration.search()` below.
+
+`aix.Tool.search(...)`, `aix.Model.search(...)` and `aix.Integration.search(...)` all return a `Page` with `.results`, `.total`, `.page_number`, `.page_total`, `.skipped` (item access — `page["results"]` — also works). **Always search before saying something isn't available, and before hardcoding an ID.** Asset names can be concatenated (e.g. "Googledrive") — normalize before comparing. Keyword matching is literal: shorten to 2–4 distinctive tokens, since a sentence-style query ("speech to text model that supports arabic") returns nothing where "speech to text arabic" returns hits.
+
+`aix.Tool.get_many(ids)` (new in 0.3.0) fetches up to 100 tools by id **or** asset path in one call → a `ToolBatch` keyed by what you asked for, plus the keys the backend didn't serve. Cheaper than a `get()` per tool when rebuilding an agent's tool list.
 
 ```python
 tools  = aix.Tool.search(query="web search", page_size=5)
@@ -241,7 +245,7 @@ analyst = aix.Agent(name="Analyst", description="Computes and charts from data y
 analyst.save()
 ```
 
-> For custom Python, use the Python Sandbox integration above. (The separate custom-utility asset was removed in 0.3.0.)
+> ⚠️ **`aix.Utility` is removed in SDK 0.3.0** (verified — absent from both `dir(Aixplain)` and `aixplain.v2`). Custom utility code, with its `def main(...)` entry-point rule, has no v2 class any more: port it to the Python Sandbox integration above, which takes any top-level function name.
 
 ## MCP servers
 
@@ -261,7 +265,7 @@ print(r.data["content"][0]["text"])            # MCP response: a `content` list 
 
 Config key is `"url"`, and it must be the server's **Streamable HTTP** endpoint (usually `.../mcp`). The docs now treat that as the only supported transport: pointing at an SSE endpoint makes `save()` fail with `Method Not Allowed`, and an unreachable URL fails with `fetch failed` — `save()` connects and enumerates actions, so the server must be reachable from aiXplain at save time. Keep to ~10 actions per server.
 
-> **MCP tools can't be deleted from the SDK:** `mcp_tool.delete()` raises `Asset is not a utility`. Delete via `DELETE https://platform-api.aixplain.com/sdk/models/<tool id>` with an `x-api-key` header.
+> **Deleting an MCP tool — call `delete()` first.** This file used to say flatly that MCP tools can't be deleted from the SDK; that is too absolute. A **PROD test on 0.2.48 deleted two MCP tools with `mcp_tool.delete()`** and both returned "Not Found" afterwards. The `Asset is not a utility` error dates from an earlier build — the docs' Remote MCP troubleshooting table still carries that row, treat it as stale. Source-verified in 0.3.0: `Tool` overrides **none** of `delete` / `before_delete` / `build_delete_payload`, so `delete()` is the generic mixin issuing `DELETE v2/tools/<encoded id>` with no utility check anywhere in the path — identical code in 0.2.48 and 0.3.0, so the error is backend-side. **Only if `Asset is not a utility` comes back**, fall back to `DELETE https://platform-api.aixplain.com/sdk/models/<tool id>` with an `x-api-key` header. (Not re-tested on 0.3.0 against PROD, but the SDK side is unchanged from the build that was.)
 
 ### Local MCP — on-prem only (STDIO)
 
@@ -302,7 +306,7 @@ db.run(action="query",  data={"query": "SELECT name, price FROM products WHERE p
 db.run(action="commit", data={"query": "INSERT INTO products VALUES (4, 'Mouse', 25.00)"})
 ```
 
-`FileUploader` (verified) is `FileUploader(backend_url=None, api_key=None, require_api_key=True)` with one method, `upload(file_path, tags=None, license="MIT", is_temp=True, return_download_link=False) -> str`. **`return_download_link=True` is required here** — the default return is the storage URL, not a link the tool can fetch. Keep the file under 100 MB and give it a `.db` extension (`Invalid file type. Only .db files are supported`). An empty `config["url"]` (e.g. an unset env var) fails with `Missing database url in data object`.
+`FileUploader` (re-verified on 0.3.0) is `FileUploader(backend_url=None, api_key=None, require_api_key=True)` with one method, `upload(file_path, tags=None, license="MIT", is_temp=True, return_download_link=False) -> str` — this `file_path` is `upload()`'s own first parameter and is **unchanged**; don't confuse it with the `aix.File(file_path=…)` constructor alias, which 0.3.0 removed (see below). **`return_download_link=True` is required here** — the default return is the storage URL, not a link the tool can fetch. Keep the file under 100 MB and give it a `.db` extension (`Invalid file type. Only .db files are supported`). An empty `config["url"]` (e.g. an unset env var) fails with `Missing database url in data object`.
 
 Writes via `commit` persist on the platform's copy and are visible to later `query` calls on the same tool; your local file is unchanged, so re-upload if you want them locally.
 
@@ -318,9 +322,16 @@ pg.run(action="query", data={"query": "SELECT version()"})
 
 `save()` does **not** test the connection — a wrong host or password only surfaces on the first `run()` (`could not translate host name`, connection refused/timeout, or `permission denied for table`). URL-encode special characters in the password, and load the string from an env var or secrets manager, never from version control. Port 5432 must be reachable from aiXplain.
 
+Writes go through `query` and run with the connection user's permissions. Since the reply carries no column names, append `RETURNING <cols>` to see what changed:
+
+```python
+pg.run(action="query", data={"query": "INSERT INTO notes (body) VALUES ('hello') RETURNING id, body"})
+# [(1, 'hello')]
+```
+
 > **Pass SQL as a dict: `data={"query": "SELECT …"}`.** The docs now say a bare string is rejected with `Could not validate inputs for 'query'`. ⚠️ This reverses earlier guidance in this file (bare string *or* dict) — I can't re-test it without a network call, and the SDK forwards `data` unchanged, so this is backend-side. Use the dict.
 
-> **There is still no `enable_commit`.** It was a v1 `SQLTool` parameter; it is not on `aix.Tool.__init__` in 0.2.48 (verified) and appears nowhere in the docs tree. A read-only workflow is `allowed_actions=["query", "schema"]` plus credential-level enforcement and a reinforcing instruction. For PostgreSQL that credential is the *only* real guard, because `query` runs writes too:
+> **There is still no `enable_commit`.** It was a v1 `SQLTool` parameter; it is not on `aix.Tool.__init__` in 0.3.0 (re-verified) and appears nowhere in the docs tree. A read-only workflow is `allowed_actions=["query", "schema"]` plus credential-level enforcement and a reinforcing instruction. For PostgreSQL that credential is the *only* real guard, because `query` runs writes too:
 >
 > ```sql
 > CREATE USER readonly_user WITH PASSWORD '…';
@@ -331,25 +342,30 @@ pg.run(action="query", data={"query": "SELECT version()"})
 
 > ⚠️ **Agent-side flakiness (SQLite).** An agent's *first* call to the SQLite tool can arrive without the SQL statement and fail, and the agent does not always retry — check `r.data.steps` for a failed `query` step before trusting an answer. Paste the output of the `schema` action into the agent's `instructions` so it never guesses column names.
 
-### `aix.Resource` / `aix.File` — the SDK-side upload path
+### `aix.File` — the SDK-side upload path
 
-The docs dropped `aix.Resource` in favour of `FileUploader`, but it still works (verified) and hands you a **retrievable backend asset** rather than a bare URL — use it when you want the upload to stay addressable.
+The docs use `FileUploader` here, but `aix.File` works too and hands you a **retrievable backend asset** rather than a bare URL — use it when you want the upload to stay addressable.
 
-**`aix.Resource` signature — `(source=None, name=None, is_temp=True, **kwargs)`.** It is a subclass of `aixplain.v2.file.File`, which changes two things:
+> ⚠️ **`aix.Resource` is deprecated in 0.3.0 and is now literally `aix.File`.** `aix.Resource is aix.File` evaluates `True`, and reading `aix.Resource` (or importing `aixplain.v2.file.Resource`) emits `DeprecationWarning: … use File instead` (verified). It is no longer a subclass with behaviour of its own, so there is nothing `Resource`-specific left to learn — write `aix.File`.
 
-- **`name` occupies the 2nd positional slot.** The old positional order blows up: `aix.Resource("DB", "business.db")` now sets `source="DB"` and raises. Always pass `source=`/`name=` by keyword.
-- **`file_path` is a read-only property** — assigning after construction raises `AttributeError: property 'file_path' of 'File' object has no setter` (verified). Keyword `file_path=` still works at construction as a compat alias (silently, no `DeprecationWarning`), but write new code with `source=`.
+**Signature — `aix.File(source=None, name=None, **kwargs)`.** `name` occupies the 2nd positional slot, so `aix.File("DB", "business.db")` sets `source="DB"` and raises. Always pass `source=`/`name=` by keyword.
 
-`source` also accepts an **HTTP(S) URL** (name inferred from the URL path; other schemes raise `ValidationError: Unsupported File URL scheme`) or a **directory** (`is_dir` becomes `True`). Validation is eager: a missing path raises `ValidationError: File source does not exist: …` at construction, before any upload, and `aix.Resource()` with no arguments raises too.
+> ⚠️ **`file_path=` is gone in 0.3.0** (verified, and this reverses earlier guidance in this file). The constructor alias and `File.create_from_file()` have both been removed, and there is no `file_path` attribute on the instance any more — `aix.File(file_path="business.db")` raises `ValidationError: File requires a source, name, or backend ID`. Port old `Resource(file_path=…)` / Skill-style code to `source=`.
 
-Because `aix.Resource` *is* an `aix.File`, the full File-asset surface comes with it — a saved upload is a retrievable backend asset, not just a URL:
+`source` also accepts an **HTTP(S) URL** (name inferred from the URL path; other schemes raise `ValidationError: Unsupported File URL scheme`) or a **directory** (`is_dir` becomes `True`). Validation is eager: a missing path raises `ValidationError: File source does not exist: …` at construction, before any upload, and `aix.File()` with no arguments raises too.
+
+A saved upload is a retrievable backend asset, not just a URL:
 
 ```python
 f = aix.File.get("<id>")                      # id, encoded asset path, or instance id; recursive=True by default
 page = aix.File.search(query="business", page_size=20)   # also page_number=, sort=, **filters
 f.download("/tmp/out")                        # folders stream down as one ZIP and are extracted safely
+f.get_signed_url(expires_in=None)             # time-limited download link (0.3.0)
 f.is_dir                                      # True for directory assets
+f.delete()                                    # 0.3.0 — root assets only
 ```
+
+> **`File.delete()` exists as of 0.3.0** (verified; it was absent in 0.2.48, where this skill said there was none). It is the plain `DELETE sdk/file-asset/<id>`, but it **refuses a non-root child** of a folder asset — a node from `folder.children` raises `ValidationError: … delete the parent folder instead of an individual child node`. Delete the root; the tree goes with it.
 
 Two upload behaviours worth knowing: every SDK HTTP call now carries a default `(connect, read)` timeout of `(10, 300)` seconds — previously it could hang forever on a silent peer — overridable per call with `timeout=` or globally via `AIXPLAIN_HTTP_CONNECT_TIMEOUT` / `AIXPLAIN_HTTP_READ_TIMEOUT`. And the presigned upload URL is validated against an allowed-host list (`*.amazonaws.com`, `*.aixplain.com`, extendable with `AIXPLAIN_UPLOAD_HOST_ALLOWLIST`) before any bytes are sent, raising `UnsafeURLError` (from `aixplain.utils.url_safety`, **not** the v2 `UntrustedURLError`) rather than a generic `FileUploadError`; https is required unless `AIXPLAIN_ALLOW_INSECURE_URLS=1`, and redirects are not followed.
 
@@ -377,7 +393,7 @@ fm.run(action="save_files", data={"requestid": rid,
 ```
 
 - **`requestid` is now required on every call** (`Required input 'requestid' is missing`). It names the folder the request's files land in: reuse it *within* one request, never across requests — a repeated `requestid` + name collides.
-- `save_content` requires `contents` **and** `names` of equal length; `names` may carry up to 3 folder levels; at most 100 items per call; both actions take an optional `tags` list (≤64 chars each).
+- `save_content` requires `contents` **and** `names` of equal length; `names` may carry up to 3 folder levels; at most 100 items per call. On `save_files`, `names` is **optional** and defaults to each URL's own file name. Both actions take an optional `tags` list (≤64 chars each).
 - **`save_files` copies files already in aiXplain storage** (e.g. a `signedUrl` from `save_content`) — not arbitrary public web URLs. For outside or runtime-generated content use `save_content`.
 - On failure the item comes back with an `error` field **instead of** `id`/`signedUrl` — e.g. `{'name': 'report.pdf', 'error': 'Failed to create file resource'}` (name collision, or a URL it couldn't fetch). Check per item, not just the call.
 - `signedUrl` links expire; re-save to get a fresh one.
@@ -418,6 +434,8 @@ for page in r.data:                                               # raw mode: a 
 ### Marketplace Search
 
 The tool formerly documented as "aiXplain Browse" (`aixplain/aixplain-browse/aixplain`) is the **same asset ID** under a new canonical path, `aixplain/aixplain-marketplace-search/aixplain`. The Browse page is now unlisted; prefer the new path.
+
+> The same asset is also reachable over HTTP as an MCP server: `POST https://models-mcp.aixplain.com/mcp/6960f934f316da19e5f22494` with `Authorization: Bearer <AIXPLAIN_API_KEY>` and `Accept: application/json, text/event-stream`. ⚠️ The unlisted Browse page pointed at **`dev-models-mcp.aixplain.com`** until it was corrected — a DEV host that will not serve PROD keys. Use the host above, and don't copy that base URL from an older copy of the page.
 
 ```python
 mkt = aix.Tool.get("aixplain/aixplain-marketplace-search/aixplain")

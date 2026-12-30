@@ -4,7 +4,7 @@
 
 Inspectors evaluate an agent's input, intermediate steps, or output at runtime and then continue, halt, rewrite, or re-run. Attach them with `inspectors=[...]` — this works on a **single agent as well as a team**.
 
-> **Changed in SDK 0.2.48.** Inspectors are now built straight off the client (`aix.Inspector(...)`) using **plain strings and dicts** — there is nothing to import. The old `from aixplain.v2.inspector import InspectorAction, InspectorActionConfig, EvaluatorConfig, EvaluatorType, EditorConfig, InspectorSeverity` classes were **removed from v2** (they survive only under `aixplain.v1.*`). If you see that import, it is pre-0.2.48 code — rewrite it as below.
+> **Changed in SDK 0.2.48, re-verified unchanged on 0.3.0.** Inspectors are built straight off the client (`aix.Inspector(...)`) using **plain strings and dicts** — there is nothing to import. The old `from aixplain.v2.inspector import InspectorAction, InspectorActionConfig, EvaluatorConfig, EvaluatorType, EditorConfig, InspectorSeverity` classes were **removed from v2**, and with v1 gone in 0.3.0 there is no import path left for them at all. If you see that import, it is pre-0.2.48 code — rewrite it as below.
 
 ### Building blocks
 
@@ -52,9 +52,18 @@ agent = aix.Agent(name="Guarded Agent", instructions="You are a helpful assistan
 agent.save()
 
 r = agent.run(query="...")
+
+# Branch on governance, NEVER on r.status — a blocked run is still "SUCCESS".
+if r.data.governance.get("status") == "BLOCKED_BY_INSPECTOR":
+    print("Response blocked:", r.data.governance.get("reason"))
+else:
+    print(r.data.output)
+
 print(r.data.governance)   # {'status': 'BLOCKED_BY_INSPECTOR', 'source': 'INSPECTOR', 'reason': '...'}
-print(r.data.output)       # on a block this is the critique, not an answer
+print(r.data.output)       # ⚠️ still populated on a block — it holds the critique, not an answer
 ```
+
+(Upstream corrected its own governed-agent sample the same way, after it had been branching on `result.status`.)
 
 ### RERUN — self-correct with retries
 
@@ -72,7 +81,7 @@ Keep `max_retries` at 2–3 and always set `on_exhaust`: `"abort"` when converge
 ### EDIT — sanitize with your own functions
 
 ```python
-# in a .py FILE — not a REPL/notebook cell (see below)
+# in a .py FILE — not a REPL/notebook cell (see the trap below)
 def evaluator_fn(text: str) -> bool:
     import re                                   # imports go INSIDE — the function runs in isolation
     return any(re.search(p, text.lower()) for p in [r"\bbypass\b", r"\bexploit\b", r"\bhack\b"])
@@ -86,12 +95,10 @@ guard = aix.Inspector(name="intent-guard", severity="high", targets=["input"],
     editor=edit_fn)                             # performs the rewrite
 ```
 
-⚠️ **Function judges run in an isolated sandbox.** The engine executes only the function's own source and looks up `evaluator_fn` (metric) / `edit_fn` (editor) at its top level.
+⚠️ **Two traps with function judges.**
 
-- **Use a module-level `def` in a `.py` file that relies only on its own arguments and its own imports** (import inside the function). Any name works: the SDK sends the source and appends `evaluator_fn = <your name>` / `edit_fn = <your name>` when needed, then checks the result binds that name at top level.
-- **`ValueError` at `Inspector(...)` for callables the engine could never run**: closures, functions that read module-level imports or globals, bound methods, decorated functions, builtins, `functools.partial`, callable instances, functions defined in a REPL or notebook cell (no retrievable source), and lambdas that cannot be isolated exactly (a lambda is accepted only when it is the sole lambda in its statement). Previously these were sent anyway and the inspector silently never fired.
-- **Module-level imports and globals are not sent.** A function that uses `re` imported at the top of your file fails at run time; the SDK does not detect that.
-- **Raw source**: pass `{"function": "<source>"}`; it is sent unchanged and must define `evaluator_fn` / `edit_fn` itself. A bare string is an asset id, not source.
+- **Name them `evaluator_fn` and `edit_fn`, at module top level in a `.py` file.** The docs state the runtime looks for exactly those names in the submitted source (`evaluator_fn not defined at top level of source` is the failure it logs). The SDK does **not** validate this — it just ships whatever you pass.
+- **Defined in a REPL or notebook cell, the check is silently skipped.** `_callable_to_string` calls `inspect.getsource(fn)`; when that raises (no source file), it falls back to the string `"<module>.<qualname>"`, which the backend cannot execute. No exception is raised locally — the inspector simply never fires.
 
 Function evaluators run synchronously and block the pipeline — no slow I/O.
 
@@ -111,7 +118,7 @@ team = aix.Agent(name="Research Team", description="...", agents=[research_agent
 team.save(save_subcomponents=True)     # needed so a sub-agent fetched via Agent.get is saved too
 ```
 
-Known paths (`aix.Inspector.search("guardrail")` as of docs `04d8c08`), with the defaults the SDK applies on fetch:
+Known paths, with the defaults the SDK applies on fetch (read off `_GUARD_CONFIG_DEFAULTS` in 0.3.0):
 
 | Path | Default `targets` | Default `action` |
 |---|---|---|
@@ -120,7 +127,7 @@ Known paths (`aix.Inspector.search("guardrail")` as of docs `04d8c08`), with the
 | `aws/contextual-grounding-check-guardrail/aws` | `["output"]` | `rerun`, 2 retries, `on_exhaust="abort"` |
 | `aws/sensitive-information-policy-guardrail/aws` | — | falls through to the catch-all |
 
-A guard the SDK has no entry for falls back to `abort` on `["input"]`, so new marketplace guards work without an SDK bump. Search rather than hardcoding — the catalog grows. (`aws/content-moderation-guardrail/aws`, listed in earlier docs, is no longer in the SDK's defaults table or the docs' search output — verify it exists before using it.)
+A guard the SDK has no entry for falls back to `abort` on `["input"]`, so new marketplace guards work without an SDK bump — the defaults table still holds exactly those three entries on 0.3.0. Search rather than hardcoding — the catalog grows. (`aws/content-moderation-guardrail/aws`, listed in earlier docs, is no longer in the SDK's defaults table or the docs' search output — verify it exists before using it.)
 
 The PII guardrail rewrites flagged values in place (`"...your phone number is {PHONE}"`) instead of blocking.
 
@@ -180,7 +187,13 @@ aiXplain's meta-agent for improving an agent from production signals (instructio
 
 > For **offline** measurement and scoring of agent quality (as opposed to runtime guardrails), the SDK now ships `aix.Eval` and `aix.Metric` — see `references/evaluation.md`.
 
-> Still **not exposed as a stable Python API** — there is no `aix.Evolver()` class. (`agent.run(...)` accepts an `evolve` parameter whose behaviour is undocumented.) Don't fabricate an Evolver API. Point users to Studio, and offer the practical alternative: iterate with the Debugger + reasoning traces and A/B different instructions/tools.
+> Still **not exposed as a stable Python API** on 0.3.0 — there is no `aix.Evolver()` class. (`agent.run(...)` still accepts an `evolve` parameter — it is declared on the `AgentRunParams` TypedDict, not in the `run()` signature — but it is typed as a bare `str` and its behaviour is undocumented. The matching `ExecutionConfig.evolve` calls it "evolution config as a JSON string".) Don't fabricate an Evolver API. Point users to **Studio**, and offer the practical alternative: iterate with the Debugger + reasoning traces and A/B different instructions/tools.
+
+> ⚠️ **`aix.EvolveType` is exported but inert.** New in 0.3.0: `aix.EvolveType` (also `from aixplain.v2 import EvolveType`), a `str` enum with `MAJOR` / `MINOR` / `PATCH`. Verified by grepping the installed SDK — the name appears **only** in its own definition and its re-exports; **nothing consumes it**, and no code path connects it to `run(evolve=…)`. It joins `Budget.max_cost` in the "accepted but has no runtime effect" family (`references/agents.md`). Don't build code around it, and don't present it as the way to trigger an evolution.
+
+> **Docs conflict (SDK wins).** The upstream Evolver page is marked `draft: true` and carries the warning that Evolver "is not yet available in the v2 SDK", so it is hidden from the published docs. That matches the SDK: the concept is real, the Python surface is not.
+
+> **Studio is being replaced by aixplain Desktop, but Evolver has no confirmed Desktop equivalent yet.** Keep pointing users at Studio here and flag it as the legacy surface — don't invent a Desktop path.
 
 ## Bodyguard / access control
 

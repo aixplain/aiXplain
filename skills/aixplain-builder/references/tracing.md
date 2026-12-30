@@ -36,9 +36,11 @@ for n, step in enumerate(r.data.steps, 1):
 | `input_tokens`, `output_tokens`, `total_tokens` | Token counts on model steps. |
 | `start_time`, `end_time`, `run_time` | Step timing. |
 | `action` | Inspector steps only: `continue` \| `rerun` \| `edit` \| `abort` — see `references/governance.md`. |
-| `error`, `diagnostic_error_codes` | Set when the step failed. |
+| `error` | `{code, message}` when the step failed. The SDK backfills `output` with `"ERROR: <message>"` for older readers. |
+| `execution_id` | On a `delegate_task` step, the id of the subagent's **own** run — poll it to get that subagent's steps. |
+| `steps` | Nested subagent steps, when the engine inlines them instead of giving an `execution_id`. |
 
-> Steps are **raw backend JSON**, not a typed object — always use `.get()`. The SDK itself reads `agent`, `unit`, `input`, `output`, `thought`, `action`, `task`, `step_id`, `used_credits`, `api_calls` and the token fields; `start_time` / `end_time` are documented but nothing in the SDK consumes them, so treat their presence as backend-version-dependent.
+> Steps are **raw backend JSON**, not a typed object — always use `.get()`. The SDK itself reads `agent`, `unit`, `input`, `output`, `thought`, `action`, `task`, `step_id`, `error`, `execution_id`, `steps`, `used_credits`, `api_calls` and the token fields; `start_time` / `end_time` are documented but nothing in the SDK consumes them, so treat their presence as backend-version-dependent. A step-level `diagnostic_error_codes` may still appear, but it is deprecated — read `error.code`.
 
 ## Execution metrics
 
@@ -59,21 +61,30 @@ Keep `request_id` (also on `r.request_id`) when you file a support ticket about 
 
 ## Tracing subagents
 
-A team (`aix.Agent(..., agents=[...])` — see `references/agents.md`) returns **one** trace covering every subagent. The `agent` field on each step is what tells them apart; `unit` names only the model or tool.
+A team (`aix.Agent(..., agents=[...])` — see `references/agents.md`) returns **one** trace for the whole team. The `agent` field on each step tells the participants apart; `unit` names only the model or tool. Each handoff is a `delegate_task` step on the parent.
 
 ```python
 r = team.run("Give me a short summary of how the Eiffel Tower was built.")
 
 for step in r.data.steps:
-    print(step["agent"]["name"], "->", step["unit"]["name"])
-# Traced research team -> delegate_task      <- parent routing
-# Trace researcher     -> actions_search     <- subagent doing the work
-# Trace writer         -> GPT-5.4
+    print(step["agent"]["name"], "->", step["unit"]["name"], step.get("execution_id", ""))
+# Traced research team -> GPT-5.4
+# Traced research team -> delegate_task 83-b721eb85-…   <- handoff, with its own run id
+# Traced research team -> GPT-5.4
 
 print(sorted({s["agent"]["name"] for s in r.data.steps}))   # who participated
 ```
 
-Parent-level coordination shows up as `delegate_task` steps on the parent; a subagent that never appears in that set was never routed to — usually an overlapping `description`.
+> **A subagent saved as its own agent runs as a separate execution** — which `save(save_subcomponents=True)` always does. Its steps are then **not** in the parent trace; the `delegate_task` step carries an `execution_id` instead. Fetch them yourself:
+>
+> ```python
+> for step in r.data.steps:
+>     if step.get("execution_id"):
+>         sub = team.poll(step["execution_id"])          # poll() accepts a bare execution id
+>         print(step["execution_id"], [s["unit"]["name"] for s in sub.data.steps])
+> ```
+>
+> When the engine inlines the subagent instead, the steps arrive nested under the step's own `steps` key (the SDK's progress renderer reads both). So **don't** conclude a subagent never ran just because its name is missing from `{s["agent"]["name"] for s in r.data.steps}` — check `execution_id` and nested `steps` first. A subagent genuinely never routed to is usually an overlapping `description`.
 
 ## Watch a run live
 
@@ -92,6 +103,8 @@ r = agent.run("What is the latest stable Python release?", progress_format="logs
 # ✓ Completed 3 steps · ⏱ 00:25.26 · API 3 · $0.013750 · ↓3652 ↑258 (3910)
 ```
 
+At `progress_verbosity` 2 or higher the renderer appends `· ↳ execution <id>` to a `delegate_task` line, so you can grab a subagent's run id while the run is still going.
+
 > **`run_async()` ignores `progress_format`** — it returns as soon as the run is submitted, logs a warning, and displays nothing. Watch an async run on the poll instead: `agent.sync_poll(ar.url, progress_format="logs")`. The value is coerced via `ProgressFormat(...)`, so a typo (`"verbose"`) raises `ValueError`, not a silent fallback.
 
 Driving the tracker directly (`aixplain.v2.agent_progress.AgentProgressTracker`) is only needed for a custom poll loop:
@@ -106,9 +119,25 @@ final = tracker.stream_progress(ar.url, format=ProgressFormat.LOGS, verbosity=2,
 
 > `stream_progress` has `timeout=300` and **raises `TimeoutError`** on expiry rather than returning an `IN_PROGRESS` response (pass `None` for unbounded). Its interval starts at `poll_interval` and backs off 10% per poll with jitter, capped at 60s. Use `start()`/`update()`/`finish()` instead when you own the poll loop — there the caller owns the interval and `poll_interval` is unused. Always `stop()` on an error path: `finish()` both stops the repaint thread and prints the summary, so skipping the summary on a failed run leaks a thread that repaints 20×/second forever.
 
+## Warnings and errors
+
+A run that reaches a limit — its iteration cap or its budget — can still succeed. It returns `SUCCESS` with an entry in `r.warnings`, each an `AgentWarning(code, message)`.
+
+```python
+r = agent.run("What are the most popular programming languages this year?")
+print(r.status)                                     # SUCCESS
+for w in r.warnings:
+    print(w.code, "-", w.message)
+# MAX_ITERATIONS_REACHED - The agent reached its maximum number of iterations; the answer may be incomplete.
+```
+
+A failed run carries a structured `r.error` — `AgentError(code, message)`. ⚠️ The docs call this field `error_details.code`; `errorDetails` is only the **wire** key and the **SDK attribute is `r.error`** — trust the SDK. `r.diagnostic_error_codes` still decodes but the SDK marks it deprecated because it mixes fatal and non-fatal codes; read `r.warnings[].code` and `r.error.code` instead. Both live on `r` and on `r.data`; the SDK promotes the nested ones onto the top level for you.
+
+**Status alone is not enough:** `SUCCESS` plus a non-empty `r.warnings` is a cut-short run. Check both.
+
 ## Monitor in the dashboard
 
-Every run — SDK, REST or Studio — also lands in the aiXplain app dashboard at **https://app.aixplain.com/dashboard**, with its steps, cost and status. Use it to watch usage and cost across agents and to open the trace of any single run without re-running it.
+Every run — SDK, REST or **aixplain Desktop** — also lands in the aiXplain app dashboard at **https://app.aixplain.com/dashboard**, with its steps, cost and status. Use it to watch usage and cost across agents and to open the trace of any single run without re-running it.
 
 Log the run's identifiers so you can find that row later — there is no documented per-run deep link, so you match on the id:
 

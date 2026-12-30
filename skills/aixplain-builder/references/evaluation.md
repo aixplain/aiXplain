@@ -4,7 +4,7 @@
 
 `aix.Eval` runs a dataset of queries through one or more agents, scores each answer with LLM-judge `aix.Metric` tools, and returns a structured, tabular result you can filter, gate, plot, and diff across runs. Offline scoring — not a runtime guardrail.
 
-> **Now documented (as of 0.2.48).** The generated Python API reference has pages for `aixplain.v2.agent_evaluator`, `aixplain.v2.eval_experiment`, and `aixplain.v2.eval_results_display`, all listed in the docs sidebar. The **prose guides still say nothing** about evaluation — there is no tutorial, no worked example, and no mention of `Eval`/`Metric` outside the API reference. Everything below is cross-checked against **installed 0.2.48 by introspection**; where the reference text and the code disagree, the code wins and the gap is flagged.
+> **API-reference only.** The generated Python API reference has pages for `aixplain.v2.agent_evaluator`, `aixplain.v2.eval_experiment`, and `aixplain.v2.eval_results_display`, all listed in the docs sidebar. The **prose guides still say nothing** about evaluation — there is no tutorial, no worked example, and no mention of `Eval`/`Metric` outside the API reference. Everything below is cross-checked against **installed 0.3.0 by introspection**; where the reference text and the code disagree, the code wins and the gap is flagged. `Eval.__init__`, `Eval.evaluate`, `Eval.create_experiment` and `Metric.create` all carry the **same signatures as 0.2.48** — nothing on this page changed in 0.3.0.
 
 ## The pieces
 
@@ -223,9 +223,9 @@ Without `configure_insights`, `executive_summary()` degrades to a deterministic 
 
 ## Gotchas
 
-> **The judge gets an empty prompt unless you flip the field flags.** `Eval` calls `metric.measure(result.data, ...)`, which builds a flat string from `metric.agent_response_data_fields` — and all three flags (`query`, `trace`, `output`) default to **`False`**, so a freshly `create`d metric sends an empty `data` string (apart from the reference line below). Set `metric.agent_response_data_fields.output = True` (plus `query` / `trace` as the rubric needs) before evaluating.
+> ⚠️ **The judge gets an empty prompt unless you flip the field flags — still unfixed in 0.3.0.** The API reference's `Eval` docstring says each metric is invoked "with `run` payload `data` containing at least `output` … and `reference`." **That is wrong.** The code calls `metric.measure(result.data)`, which builds a flat string from `metric.agent_response_data_fields` — and all three flags (`query`, `trace`, `output`) default to **`False`**, so a freshly `create`d metric sends an empty `data` string and the judge scores nothing. Re-confirmed on 0.3.0 by introspection: `AgentResponseDataFields().give_metric_input(response)` returns `''`, because every branch of its body is behind one of those flags. Set `metric.agent_response_data_fields.output = True` (plus `query` / `trace` as the rubric needs) before evaluating — the SDK will not warn you.
 
-> **`reference` reaches the metric only after 0.2.48.** In 0.2.48 and earlier there is no code path from `EvalCase.reference` into the metric payload; put the expected answer in the query text instead (`metric.additional_input_prompt` is per metric, not per case). In later releases `Eval` calls `metric.measure(result.data, reference=case.reference)`, which appends a `Reference: <value>` line to the `data` string whenever the case reference is not `None` or a blank string. The line is added regardless of the `query`/`trace`/`output` flags, so reference-free rubrics see it too. A custom subclass that overrides `measure(self, agent_response)` without a `reference` keyword still runs, without the reference, and a `UserWarning` is raised once per metric.
+> **`reference` never reaches the metric.** There is no code path from `EvalCase.reference` into the metric payload — it is carried on the result row for *your* analysis only. For reference-based judging, put the expected answer in the query text or use `metric.additional_input_prompt`.
 
 > **`Metric.create` discards `allowed_actions` and `**kwargs`** — the first statement of the body is literally `del allowed_actions, kwargs`. The docs now admit this ("currently unused" / "reserved for future use"), but it is silent, not a warning. `create` also leaves `score_type`, `threshold` and `agent_response_data_fields` unset on the returned object.
 
@@ -233,7 +233,7 @@ Without `configure_insights`, `executive_summary()` degrades to a deterministic 
 
 > **plotly is not a dependency.** Every `plot_*` helper and `Experiment.plot_runs_regression` needs `pip install plotly`, plus `nbformat>=4.2.0` for inline notebook display.
 
-When the installed version differs from 0.2.48, introspect before trusting any of the above:
+When the installed version differs from 0.3.0, introspect before trusting any of the above:
 
 ```python
 import inspect, aixplain.v2.agent_evaluator as ae
