@@ -7,27 +7,29 @@
 After deploy, point the user to the app (everything moved from `console.`/`studio.` to **`app.aixplain.com`**):
 - Dashboard — usage, latency, cost, run traces: `https://app.aixplain.com/dashboard`
 - Marketplace: `https://app.aixplain.com/marketplace`
-- Visual builder: `https://app.aixplain.com/studio` · Analytics: `https://app.aixplain.com/dashboard`
-  (aiXplain consolidated onto `app.aixplain.com`: as of docs `04d8c08` there are still **zero** `studio.aixplain.com` / `console.aixplain.com` references, and no per-agent deep link such as `/build/<ID>/schema` is documented. Hand the user the agent **ID** with the link.)
+- API keys — Settings → API keys: `https://app.aixplain.com/team/settings?tab=api-keys`
+
+To **open or edit the agent itself**, send the user to **aixplain Desktop** (`https://aixplain.com/one` — the docs call it "aixplain One on Desktop"): open **Agents** and select it, or ask **aixplain One** to run or change it. Always hand over the agent **ID** — there is no documented per-agent deep link such as `/build/<ID>/schema`, and no `studio.aixplain.com` / `console.aixplain.com` host survives. Studio is being replaced by aixplain Desktop, so don't offer a Studio link as the place to edit an agent.
 
 ### Two deployment modes
 
-The agent definition and its governance are identical in both; choose on data and infrastructure needs.
+**Agents deploy with the aixplain OS**, so the same definition runs wherever that OS runs. The agent definition and its governance are identical in both modes; choose on data and infrastructure needs.
 
 | Mode | Where it runs | Choose it for |
 |---|---|---|
-| **Cloud (serverless)** | aiXplain-managed cloud — the default | Fastest path to production, autoscaling handled for you |
-| **On-prem** | Your own infrastructure, including air-gapped | Data sovereignty, regulatory compliance, zero outbound connectivity |
+| **aixplain cloud** | The aixplain OS on aiXplain's managed cloud — **shared, in the US**, which is what you get at sign-up; or **dedicated** to your organization in a cloud region you pick (Enterprise) | Fastest path to production, autoscaling handled for you |
+| **Private** | Your own aixplain OS on your infrastructure: on-prem, in your VPC, or air-gapped (Enterprise) | Data sovereignty, regulatory compliance, zero outbound connectivity |
 
-Named **Cloud** as of docs `04d8c08` (previously "Web"). "Edge" has not been a mode for some time, and **Desktop is no longer listed as a deployment mode** either — the deployment page is now Cloud/on-prem only. The desktop app still exists as a no-code *authoring* surface (`https://app.aixplain.com/guide/desktop`), with **no SDK surface at all**: no flag, no class, nothing in `dir(Aixplain)`. Don't invent an SDK API for it, and don't offer it as a place to deploy an agent.
+> **Renamed, and a taxonomy correction.** The modes were "Cloud"/"On-prem" (and "Web" before that); they are now **aixplain cloud** and **Private**. **Dedicated is an option of the managed cloud, not of Private** — a dedicated single-tenant OS that aiXplain still runs for you is *aixplain cloud*, not a private deployment. "Edge" and "Hybrid" are no longer modes, and **Desktop is not a deployment mode** either. **aixplain One on Desktop** is the no-code *authoring* surface (`https://aixplain.com/one`) and the replacement for Studio, with **no SDK surface at all**: no flag, no class, nothing in `dir(Aixplain)` on 0.3.0. Don't invent an SDK API for it, and don't offer it as a place to deploy an agent.
 
-**On-prem** runs the whole platform inside the customer network — install, updates, license validation and runtime are self-contained, and aiXplain staff have no access to the environment. It is arranged via aiXplain, **not toggled by an SDK flag**, and there is no documented per-deployment SDK config (e.g. custom backend URL).
+A **private deployment** runs your own aixplain OS inside your network — install, updates, license validation and runtime are self-contained. It is arranged via aiXplain, **not toggled by an SDK flag**, and there is no documented per-deployment SDK config (e.g. custom backend URL).
 
-- Containerized services on **Linux (Docker / Docker Compose)**, scaled out behind a load balancer; GPU nodes for model serving are customer-provisioned.
+- Containerized services on **Linux (Docker / Docker Compose) running on CPUs**, scaled out behind a load balancer. Add **GPU nodes only to host your own models**; how many depends on the models and the load.
 - Air-gapped install ships as **signed offline bundles**; updates are signed patch bundles verified by **SHA-256** checksums; **perpetual licenses validate locally with no call-home**.
 - Data, models, logs and telemetry stay in-network. Inference runs **in memory with nothing written to disk by default**, and prompts/responses are never used for training. The only opt-in exceptions that persist are **RAG embeddings** and **configured agent/session memory**, governed by RBAC and model-scoped keys.
+- **Staff access only when you grant it.** On your servers aiXplain staff reach the environment only with your grant, to install, update and patch. (Earlier docs — and earlier versions of this file — said staff have *no* access at all; that was corrected upstream.)
 - Supports data-residency / access-governance regimes (e.g. SDAIA, NCA, GCC data protection).
-- **Not all services are available on-prem** — scope the deployment with aiXplain (`https://www.aixplain.com/contact`).
+- Agents, tools and governance work as they do in the cloud. (The old "not all services are available on-prem" caveat was **dropped** upstream — still scope the deployment with aiXplain at `https://www.aixplain.com/contact`.)
 
 ### Before going live (cloud)
 
@@ -47,7 +49,7 @@ Named **Cloud** as of docs `04d8c08` (previously "Web"). "Edge" has not been a m
 | File upload only (`/sdk/file/upload/temp-url`, `/sdk/file/upload-url`) | `Authorization: token YOUR_API_KEY` |
 | MCP endpoints (`models-mcp.aixplain.com`) | `Authorization: Bearer YOUR_API_KEY` (agent MCP also accepts `x-api-key`) |
 
-> ⚠️ **Docs/SDK conflict on the upload header.** The REST page now shows `x-api-key` on `/sdk/file/upload/temp-url`; the installed SDK sends `Authorization: token <key>` (`aixplain/v2/upload_utils.py`, verified). `token` is the form that is known to work — use it, and treat `x-api-key` there as unconfirmed.
+> ⚠️ **Docs/SDK conflict on the upload header.** The REST page now shows `x-api-key` on `/sdk/file/upload/temp-url`; the installed SDK sends `Authorization: token <key>` (`aixplain/v2/upload_utils.py`, re-verified on 0.3.0). `token` is the form that is known to work — use it, and treat `x-api-key` there as unconfirmed.
 
 Requests with a body also need `Content-Type: application/json`. The key is the **workspace (team)** key — keep it server-side.
 
@@ -251,7 +253,7 @@ Keys come from Team settings → API keys (`https://app.aixplain.com/team/settin
 
 ```python
 from datetime import datetime
-from aixplain import APIKey, APIKeyLimits, TokenType
+from aixplain.v2 import APIKey, APIKeyLimits, TokenType   # also: from aixplain.v2.api_key import ...
 
 # Admin key: create a member key with per-asset + global limits, a budget and an expiry
 new_key = aix_admin.APIKey(
@@ -275,12 +277,21 @@ print(key.id, key.name, key.is_admin, key.global_limits, key.asset_limits)
 key.asset_limits = [APIKeyLimits(model="669a63646eb56306647e1091", request_per_minute=2)]
 key.save()
 
-aix_admin.APIKey.search()          # list every key in the workspace — admin only
+aix_admin.APIKey.search()          # list every key in the workspace — admin only (APIKey.list() returns the bare list)
+
+# Shorthand setters — edit one cap without rebuilding APIKeyLimits, then save()
+key.set_request_per_minute(2, model="669a63646eb56306647e1091")   # model=None targets the GLOBAL limits
+key.set_token_per_day(1_000_000)
+key.save()
 ```
+
+> The setters only *mutate* an existing per-asset entry: `set_*(value, model=…)` for a model with no row in `asset_limits` raises `ResourceError: Limit for model … not found in the API key`. Add the row with `APIKeyLimits(model=…)` first.
 
 Global and per-asset limits are **both** enforced — whichever is stricter bites first; global does not override per-model. Enforcement lives in the **Access layer inside AgenticOS** and covers every invocation path (REST, SDK, an agent's backbone LLM including team agents, and multi-agent pipelines), so capping a model caps it workspace-wide. Over-limit requests are **rejected immediately, not queued**, and limit changes take effect at the **start of the next timeframe** (next minute / next day).
 
 Monitor usage: `aix.APIKey.get_usage_limits()` or `get_usage_limits(model=MODEL_ID)` (use IDs, not paths) → `APIKeyUsageLimit` rows with `daily_request_count/limit`, `daily_token_count/limit`, `model`. The row with `model=None` is the **global scope**; all-`None` counts just mean no global cap is configured — ignore it unless you set one.
+
+> **Two usage calls, easy to confuse.** `APIKey.get_usage_limits()` is a **classmethod** — it always reports the key that authenticated the client. `key.get_usage()` is an **instance** method reading *that* key's usage, which is how an admin inspects a member key it fetched with `get()` / `get_by_access_key()`. Both return the same `APIKeyUsageLimit` rows.
 
 | HTTP | Meaning |
 |---|---|
@@ -303,7 +314,7 @@ Error-string triage: `Invalid API key` = deleted/expired/mistyped or wrong works
 
 The unified `aix.*` client (`from aixplain import Aixplain`) is agent/model/tool-centric. **Pipelines, fine-tuning, benchmarking, and datasets/corpora have no v2 API.**
 
-They used to be reachable through the legacy v1 factories, but **v1 is removed in SDK `0.3.0`** — `0.2.48` is the last release that ships it (`aixplain._compat.LAST_V1_RELEASE` / `V1_REMOVED_IN`). After 0.3.0 those import paths (`aixplain.v1`, `.factories`, `.modules`, `.enums`, `.decorators`, `.base`, `.processes`) raise an error naming the v2 replacement rather than a bare `ModuleNotFoundError`. Do **not** hand a user v1 factory code: on 0.3.0+ it cannot run, and on 0.2.48 it only buys time. If they genuinely need the old behaviour today, the honest answer is to pin `pip install 'aiXplain==0.2.48'` and plan the port — the map is **MIGRATION.md** (`https://github.com/aixplain/aiXplain/blob/main/MIGRATION.md`), which is not shipped inside the wheel.
+They used to be reachable through the legacy v1 factories, but **v1 is gone as of SDK `0.3.0`** (now released) — `0.2.48` was the last release that shipped it (`aixplain._compat.LAST_V1_RELEASE` / `V1_REMOVED_IN`). Verified on 0.3.0: those import paths (`aixplain.v1`, `.factories`, `.modules`, `.enums`, `.decorators`, `.base`, `.processes`) raise a `ModuleNotFoundError` whose message names the v2 replacement instead of failing bare. Do **not** hand a user v1 factory code: on 0.3.0+ it cannot run, and on 0.2.48 it only buys time. If they genuinely need the old behaviour today, the honest answer is to pin `pip install 'aiXplain==0.2.48'` and plan the port — the map is **MIGRATION.md** (`https://github.com/aixplain/aiXplain/blob/main/MIGRATION.md`), which is not shipped inside the wheel.
 
 So for these four capabilities, route the user to a surface that still exists:
 
@@ -312,6 +323,8 @@ So for these four capabilities, route the user to a surface that still exists:
 | **Pipelines** | Build visually in Studio (`https://app.aixplain.com/studio`) and run by ID, or compose the steps as a **team agent** — the v2-native way to do multi-step work. |
 | **Fine-tuning / benchmarking** | Studio / platform UI; there is no v2 SDK surface. |
 | **Datasets / corpora** | Upload as `aix.File` assets or index the content into a knowledge base (`references/knowledge-memory.md`). |
+
+> ⚠️ **Studio is being replaced by aixplain Desktop, but pipelines, fine-tuning and benchmarking have no confirmed Desktop equivalent yet.** Keep sending users to Studio for those three and say it is the legacy surface — don't invent a Desktop path for them.
 
 ## v1 → v2 migration
 
@@ -330,5 +343,7 @@ agent = aix.Agent(name="Researcher", description="Finds facts",
 ```
 
 Rough map: `AgentFactory.create` → `aix.Agent(...).save()` · `ModelFactory.get` → `aix.Model.get` · `PipelineFactory` → no replacement (see the table above). MIGRATION.md has the full list.
+
+**Two more 0.3.0 renames, verified by introspection:** `aix.Utility` is **removed** (no longer in `dir(Aixplain)`; `from aixplain.v2 import Utility` raises `ImportError`), and `aix.Resource` is **deprecated in favour of `aix.File`** — `aixplain.v2.Resource is aixplain.v2.File` is now `True`, and touching it emits `DeprecationWarning: aixplain.v2.Resource is deprecated; use aixplain.v2.File instead`. Write `aix.File` in new code.
 
 > The repo enforces this in CI: a guard test rejects any shipped markdown whose snippet imports a removed v1 path, on the grounds that *"a snippet nobody can run is worse than no snippet."* Keep v1 import lines out of skill content.

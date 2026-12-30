@@ -1,6 +1,6 @@
 # Agents & team agents
 
-[Create](#create-a-single-agent) · [Lifecycle](#lifecycle) · [Run](#run) · [Budget](#budget-cost--time--iteration-caps) · [Sessions](#sessions-multi-turn-memory) · [Skills](#skills) · [Files](#files-persistent-file--folder-assets) · [Triggers](#triggers-scheduled--event-driven-runs) · [Teams](#team-agents-multi-agent) · [Update](#update-a-deployed-agent) · [Troubleshooting](#troubleshooting)
+[Create](#create-a-single-agent) · [Lifecycle](#lifecycle) · [Run](#run) · [Budget](#budget-cost--time--iteration-caps) · [Sessions](#sessions-multi-turn-memory) · [Skills](#skills) · [Files](#files-persistent-file--folder-assets) · [Triggers](#triggers-scheduled--event-driven-runs) · [Teams](#team-agents-multi-agent) · [Static graph](#static-graph-explicit-node--edge-orchestration) · [Update](#update-a-deployed-agent) · [Troubleshooting](#troubleshooting)
 
 An agent runs a **plan → act → observe → repeat** loop: it reads its instructions, picks tools, calls models/tools, and returns text, markdown, or JSON. A "team agent" is the **same `Agent` class** — passing `agents=[...]` is what makes it a team. There is no separate `TeamAgent` class. (The docs now say the same: "There is no separate team class"; the app still labels an agent with subagents a *team agent*.)
 
@@ -26,7 +26,7 @@ Constructor parameters (all verified against the SDK):
 | `instructions` | `None` | Internal guidance, not shown to users. Supports `{{placeholders}}`. |
 | `tools` | `[]` | Marketplace tools, models-as-tools, integrations, KB index tools. |
 | `llm` | GPT-5.4 (`69b7e5f1b2fe44704ab0e7d0`) | A `Model` object or a **model id** — an asset *path* string fails with `model.Invalid id`, so wrap paths in `aix.Model.get(path)`. Set `llm.inputs.temperature` / `reasoning_effort` on the `Model` before passing it; they are saved with the agent. **Omit unless the user asks for a specific model.** |
-| `output_format` | `"text"` | `"text"` \| `"markdown"` \| `"json"`. |
+| `output_format` | `"text"` | Typed `Literal["markdown","text","json"]` in 0.3.0 (was a bare `str`) — the valid values are now discoverable via `aix.OutputFormatValue`. |
 | `expected_output` | `None` | Schema (str/dict/Pydantic model). Required when `output_format="json"`. |
 | `agents` | `[]` | Subagents — passing this makes it a **team**. |
 | `tasks` | `[]` | Structured-workflow tasks (see Teams below). |
@@ -34,13 +34,10 @@ Constructor parameters (all verified against the SDK):
 | `skills` | `[]` | `aix.Skill` objects or ids — each must be `save()`d first (see Skills). |
 | `files` | `[]` | `aix.File` objects/dicts/ids permanently attached to the agent — each must be `save()`d first (see Files). |
 | `budget` | `Budget(None, None, None)` | Cost / duration / iteration caps. Always present; all-`None` means no enforcement. |
-| `context_overflow_strategy` | `None` | `"truncate"` (engine default) \| `"summarize"` — how the working context is trimmed. |
-| `effort_policy` | `None` | `EffortPolicy` or dict: reasoning effort per step, a router for messages that need no tool, a cap on tool calls per turn. |
-| `thinking_deadline_seconds` / `after_tool_thinking_deadline_seconds` | `None` | Longest silent thinking of one model call. Past it the call is made again without thinking; the dropped call is still billed. |
-| `tool_result_max_chars` / `tool_result_max_chars_by_tool` | `None` | Most characters of a tool result the model reads (0 = no limit, else at least 64). |
-| `tool_overrides` | `None` | `{tool: {"name", "description", "parameters"}}` as the model sees the tool. |
-| `tool_result_trim` | `None` | `{tool: {"keep_fields", "max_items", "max_words"}}` for JSON results. |
-| `skill_judge` | `None` | `SkillJudge` or dict: tuning of the judge for `activation: auto` skills. Saved only, not per run. |
+| `context_overflow_strategy` | `None` | `"truncate"` (engine default) \| `"summarize"` — how the working context is trimmed. Typed `Literal` in 0.3.0 (`aix.ContextOverflowStrategyValue`). |
+| `graph` | `None` | **New in 0.3.0.** A `Graph` (or `GraphDict`) that pins execution to explicit nodes and edges — see [Static graph](#static-graph-explicit-node--edge-orchestration). |
+| `graph_version` | `None` | **New in 0.3.0.** Defaults to `"1"` when a `graph` is set. Setting it without a `graph` raises `ValidationError`. |
+| `strategy` | `None` | **New in 0.3.0.** `StaticGraphStrategy(max_iterations=, expose_reasoning=, budget=)`. Auto-created when a `graph` is set; invalid without one. |
 | `planner` / `supervisor` / `response_generator` | `None` | LLM overrides for the coordination micro-agents. A `Model`, model id str, or dict — **not** an asset path (same `model.Invalid id` trap as `llm`). (Renamed from `planner_id` / `supervisor_id`; `response_generator` is new and serializes to the wire key `responder`.) |
 | `max_iterations` | `None` | **Deprecated.** Constructor value is folded into `budget.max_iterations` with a `DeprecationWarning`. |
 | `max_tokens` | `2048` | Caps **output** tokens. |
@@ -62,7 +59,7 @@ agent.save()
 agent.delete()
 ```
 
-`save()` is the deploy step — there is no separate `agent.deploy()`. After saving, share the Studio links (see SKILL.md).
+`save()` is the deploy step — there is no separate `agent.deploy()`. After saving, tell the user the agent is saved in their workspace: they open **Agents** in **aixplain Desktop** and select it, or ask **aixplain One** to run or change it. Always give them the agent ID. API keys are created in the web app under **Settings → API keys** (https://app.aixplain.com/team/settings?tab=api-keys). (Studio is being replaced by aixplain Desktop — don't send people to Studio.)
 
 ## Run
 
@@ -75,8 +72,11 @@ r.error_message      # None on success
 r.used_credits       # float — NOTE: often 0.0 for agents; read cost from execution_stats instead
 r.run_time           # seconds
 r.request_id         # backend run id — quote this in support tickets
+r.execution_id       # property: request_id, else the id parsed out of r.url — feed it to poll()
 r.session_id         # set when the run went through a session
-r.diagnostic_error_codes
+r.warnings           # [AgentWarning(code, message)] — non-fatal, e.g. MAX_ITERATIONS_REACHED
+r.error              # AgentError(code, message) on failure (wire key `errorDetails`)
+r.diagnostic_error_codes   # DEPRECATED: mixes fatal and non-fatal codes
 r.data.artifacts     # files the run produced (id, name, mime_type, url, sha256, byte_size, …)
 r.data.critiques     # inspector feedback
 r.data.governance    # budget/policy verdict — see below
@@ -84,7 +84,17 @@ r.data.governance    # budget/policy verdict — see below
 
 > For the authoritative run cost, use `r.data.execution_stats["credits"]` — `r.used_credits` is frequently `0.0` on agent runs.
 
-Useful `run()` parameters: `query` (str or dict, **positional**), `session` (multi-turn — a `Session` or session id), `attachments` (images/audio for this run — URLs, or local files as `Path(...)` / `{"path": ...}`, which are auto-uploaded; plain-string local paths are deprecated), `history` (list of `{"role","content"}` to seed context; cannot be combined with `session`), `variables` (dict substituted into `{{placeholders}}` in instructions/description), `run_response_generation` (set `True` for JSON output), `execution_params` (per-run overrides, e.g. `{"context_overflow_strategy": "truncate"}`), `criteria`, `evolve`, `identifier` (the **end-user identity**: scopes per-user memory and is sent as `x-user-id` on outbound tool/LLM calls; it is not echoed on the run/poll response, so never use it as a run tag; correlate runs with `result.request_id`), `progress_format` (`None` = silent | `"status"` one line | `"logs"` step timeline), `progress_verbosity` (`1` steps, `2` + thoughts, `3` + full I/O), `progress_truncate` (default `True`), `run_retries` / `run_retry_wait` (extra submission attempts; total = 1 + n), `timeout` (default 300s — the SDK stops waiting, the server run continues), `wait_time` (poll interval, default 0.5s). Any other keyword (e.g. `tags=`, `labels=`) emits a `UserWarning`: the backend ignores it.
+> **`warnings` / `error` replace `diagnostic_error_codes` (0.3.0).** A run that hits a cap still returns `SUCCESS` with an entry in `r.warnings` (`{code, message}` — e.g. `MAX_ITERATIONS_REACHED`, `BUDGET_EXCEEDED`); a failed run reports a structured `r.error.code`. `diagnostic_error_codes` is carried for compatibility but is marked deprecated in the SDK because it mixes fatal and non-fatal codes. ⚠️ The docs call the failure field `error_details.code`; the **SDK attribute is `r.error`** (`errorDetails` is only the wire key) — trust the SDK.
+
+Useful `run()` parameters: `query` (str or dict, **positional**), `session` (multi-turn — a `Session` or session id), `attachments` (media for this run — a URL, a local path **or `Path`**, a dict, or a **saved `aix.File`** (both new in 0.3.0); local paths are auto-uploaded, a saved `File` is attached by signed URL), `history` (list of `{"role","content"}` to seed context; cannot be combined with `session`), `variables` (dict substituted into `{{placeholders}}` in instructions/description), `run_response_generation` (set `True` for JSON output), `execution_params` (per-run overrides, e.g. `{"context_overflow_strategy": "truncate"}`), `criteria`, `evolve`, `identifier`, `progress_format` (`None` = silent | `"status"` one line | `"logs"` step timeline), `progress_verbosity` (`1` steps, `2` + thoughts, `3` + full I/O), `progress_truncate` (default `True`), `run_retries` / `run_retry_wait` (extra submission attempts; total = 1 + n), `timeout` (default 300s — the SDK stops waiting, the server run continues), `wait_time` (poll interval, default 0.5s).
+
+> **`evolve=` (run level).** It *is* a real run kwarg — `inspect.signature(Agent.run)` shows only `**kwargs` because the signature is `Unpack[AgentRunParams]`, and `AgentRunParams.evolve` is `Optional[str]`. Verified against `build_run_payload`: the string is forwarded **verbatim** as a top-level `evolve` on the wire, and `ExecutionConfig.evolve` is its session-scoped twin (`aix.Session(..., execution_config=ExecutionConfig(evolve=...))`), so it persists for every message on that session.
+>
+> ```python
+> agent.run("Improve your own prompt, then answer: what is ML?", evolve="<json evolve config>")
+> ```
+>
+> The SDK never parses or validates that string, so the JSON schema is **not verifiable by introspection** — get it from the Evolver docs. ⚠️ `aix.EvolveType` (`MAJOR`/`MINOR`/`PATCH`) is exported but **inert**: it appears only in `v2/enums.py`, `v2/__init__.py` and `core.py`, and nothing in the SDK consumes it — do not assume `evolve=EvolveType.MINOR` works. The Evolver concept itself lives in `references/governance.md`.
 
 > **Not run parameters:** output length and the iteration cap are *agent* settings — `agent.max_tokens` and `agent.budget.max_iterations`, then `save()`. There is **no `budget=` run kwarg**: `build_run_payload` explicitly pops any stray `budget` key (verified), so passing one is silently ignored.
 
@@ -92,7 +102,7 @@ Attachment media must be reachable at run time — a URL behind a login or an ex
 
 > **Run-time `files=` ≠ constructor `files=`.** On `run()`, `files=` is a **deprecated alias for `attachments`** (per-run media, warns when used). On the constructor it means persistent File assets. Use `attachments=` for run inputs and reserve `files=` for the agent definition.
 
-> **`session_id=` is dead.** Re-verified at 0.2.48: `generate_session_id()` and `create_session()` are **gone** from `Agent`, and `session_id` sits in `Agent._RUN_CONTROL_KEYS`, so it is stripped before the payload is built — a `session_id=` kwarg passed to `run()` never reaches the run body — it travels only as an `x-session-id` correlation header, so the run executes **statelessly** with no error and no warning. Old code keeps "working" while quietly losing all memory. Use `session=` (see Sessions).
+> **`session_id=` is dead.** Re-verified at 0.2.48: `generate_session_id()` and `create_session()` are **gone** from `Agent`, and `session_id` sits in `Agent._RUN_CONTROL_KEYS`, so it is stripped before the payload is built — a `session_id=` kwarg passed to `run()` never reaches the run body — it travels only as an `x-session-id` correlation header, so the run executes **statelessly** with no error and no warning. Old code keeps "working" while quietly losing all memory. Use `session=` (see Sessions). Still true at 0.3.0, and the docs now carry the same warning upstream, naming the same two removed methods.
 
 **Async:**
 ```python
@@ -121,14 +131,16 @@ agent.budget.max_cost = 1.0          # or set field-by-field, then save()
 | Field | Meaning |
 |---|---|
 | `max_cost` | Credits for one run (1 credit = 1 USD). |
-| `max_duration_seconds` | Wall-clock seconds before the run is blocked. |
+| `max_duration_seconds` | Wall-clock seconds before the run is blocked. Up to a minute of agent setup does not count against it (docs, 0.3.0). |
 | `max_iterations` | Reasoning steps in one run. |
+
+> **A long `max_duration_seconds` needs a matching `timeout=` (new docs note).** `agent.run()` stops waiting after **300s** and raises `TimeoutError` even when `max_duration_seconds` is higher — pass `agent.run(query, timeout=900)` too. The docs add that on **0.2.48** the server run also stopped at 300s, so you had to pass the limit twice (`execution_params={"max_time": 900}`). **That second workaround is obsolete on 0.3.0**: verified in `build_run_payload`, the SDK no longer sends a `maxTime: 300` default (0.2.48 did, at `agent.py:2244`), and the comment states the backend now resolves the duration from `budget.maxDurationSeconds` and its own default. Passing `max_time` still works and still outranks the budget — so only pass it if you mean to override. ⚠️ `aixplain.v2.exceptions.TimeoutError` **does** subclass the builtin `TimeoutError` in 0.3.0 (verified MRO), so a plain `except TimeoutError:` catches it, contrary to the docs note.
 
 Every agent always has a `budget` object; every field defaults to `None`, meaning **no cap until you set one** — and `0` is a cap of zero, not "unlimited". (The docs used to claim a default of `5` iterations for agents and teams; they now say `None` — don't rely on an implicit cap.) Limits are checked **between steps**: a blocked run stops planning and answers from the steps it already finished.
 
 > **Silent no-op:** `agent.max_iterations = 30` after construction never reaches the save payload *or* the run payload — the value is lost without an error (re-verified at 0.2.48 against `build_save_payload()` / `build_run_payload()`). Only `agent.budget.max_iterations = 30` works. The docs now carry the same warning. (The constructor kwarg `max_iterations=` still works but is deprecated; if both are given, `budget` wins with a `UserWarning`.)
 
-> **Field-verified (still not in the docs):** `max_cost` is **accepted and persisted but not enforced** at runtime — a run that exceeds it completed and billed normally. The docs get as far as admitting `used_credits` "can end above `max_cost`" because the final answer step still runs; our test saw no cut-off at all. Treat `max_cost` as advisory and bound runs with `max_duration_seconds` / `max_iterations`.
+> **`max_cost` — conflict, re-check before relying on it.** Our field test found it **accepted and persisted but not enforced**: a run that exceeded it completed and billed normally. The 0.3.0 docs now show the opposite — `max_cost = 0` blocking with `{'status': 'BLOCKED_BY_BUDGET', 'reason': 'Cost limit exceeded: $0.0000/$0.0000'}` plus a `BUDGET_EXCEEDED` entry in `r.warnings`. Nothing in the SDK settles it (enforcement is backend-side). Until re-tested, still bound runs with `max_duration_seconds` / `max_iterations`, and note that `used_credits` can end above `max_cost` either way because the final answer step still runs.
 
 **Per-run override (verified in `build_run_payload`).** The agent's *current* budget is serialized into `executionParams.budget` on every run, and the backend merges it field-by-field over the persisted default. So mutate `agent.budget.<field>` after `save()` and before `run()` to change one run only — the saved budget is untouched. For the same reason a hand-written `execution_params={"budget": {...}}` is **overwritten** whenever the agent's own budget has any field set.
 
@@ -141,7 +153,7 @@ r.data.governance.get("source")   # "SYSTEM" (budget) | "INSPECTOR" | None when 
 r.data.governance.get("reason")   # e.g. "Duration limit exceeded: 0.0s/0.0s"
 ```
 
-> **Two gotchas.** A budget-blocked run still reports `r.status == "SUCCESS"` and still returns an answer. And `data.governance` is *always* a dict — when the backend sends nothing it is `{'status': None, 'source': None, 'reason': None}`, which is truthy. Test `r.data.governance.get("status")`, never `if r.data.governance:`.
+> **Two gotchas.** A budget-blocked run still reports `r.status == "SUCCESS"` and still returns an answer (0.3.0 also puts a `BUDGET_EXCEEDED` entry in `r.warnings`). And `data.governance` is *always* a dict — when the backend sends nothing it is `{'status': None, 'source': None, 'reason': None}`, which is truthy. Test `r.data.governance.get("status")`, never `if r.data.governance:`.
 
 ## Sessions (multi-turn memory)
 
@@ -153,6 +165,8 @@ agent.run("What is my name?", session=session)     # remembers; or session=sessi
 
 `session=` accepts a `Session` object or an id string — anything else raises `TypeError`. Sessions live on the server and are bound to one agent, so a fresh client (`aix.Agent.get(id)`) resumes the same conversation from `session.id` alone. Save payload is `{'agentId', 'name', 'status'}` (+ `executionConfig` if set); statuses are `active | completed | failed | archived`. Sessions are **never auto-deleted** — call `session.delete()` when done.
 
+**Attachments persist across turns (0.3.0).** A file passed as `attachments=` on one turn of a session stays readable on every later turn of that session, under an `inputs/` folder — you do not attach it again. (This is the run-input counterpart of the constructor's `files=`, which lands in `agent_files/`.)
+
 For one run's worth of prior turns *without* a stored session, pass `history=[{"role","content"}, …]` instead; nothing is persisted, and it cannot be combined with `session=`.
 
 Persist per-session run config instead of repeating it on every call:
@@ -160,14 +174,14 @@ Persist per-session run config instead of repeating it on every call:
 ```python
 from aixplain.v2 import Budget, ExecutionConfig
 cfg = ExecutionConfig(execution_params={"max_tokens": 1024, "output_format": "text"},
-                      criteria="Be concise.", identifier=end_user_id,  # the end user this session acts for
+                      criteria="Be concise.", identifier="support-desk",
                       budget=Budget(max_iterations=20))   # also: evolve, run_response_generation
 aix.Session(agent=agent, name="Configured", execution_config=cfg)
 ```
 
 `ExecutionConfig.budget` (a `Budget` or a dict) is the **session-scoped equivalent of `agent.budget`** — it serializes into `executionParams.budget`, so every message posted to the session runs under it. A deprecated `execution_params["max_iterations"]` is folded into that budget (the `Budget` wins) and never emitted on its own.
 
-Message management: `session.messages()`, `add_message(role, content, attachments=[...], tools=[...])`, `get_message(id)`, `delete_message(id)`, `react(message_id, "LIKE"|"DISLIKE"|None)` (assistant messages only); plus `aix.Session.get(id)`, `clone()`, `save()` (rename) and `delete()`. Each run appends a `user` and an `assistant` message. A `SessionMessage` carries `sequence`, `role`, `content`, `reaction`, `request_id`, `attachments`, `created_at`; the session itself exposes `message_count`, `last_message_preview`, `last_message_at`, `run_status`. `content` may be empty when `attachments` carry the turn's input (e.g. an audio clip that *is* the prompt); each attachment entry is a URL string, a `pathlib.Path` (uploaded for you), or a dict with `url`/`path` plus optional `type`/`name`/`mimeType`. Plain-string local paths are deprecated (they warn, and dotfiles/system paths are refused).
+Message management: `session.messages()`, `add_message(role, content, attachments=[...], tools=[...])`, `get_message(id)`, `delete_message(id)`, `react(message_id, "LIKE"|"DISLIKE"|None)` (assistant messages only); plus `aix.Session.get(id)`, `clone()`, `save()` (rename) and `delete()`. Each run appends a `user` and an `assistant` message. A `SessionMessage` carries `sequence`, `role`, `content`, `reaction`, `request_id`, `attachments`, `created_at`; the session itself exposes `message_count`, `last_message_preview`, `last_message_at`, `run_status`. `content` may be empty when `attachments` carry the turn's input (e.g. an audio clip that *is* the prompt); each attachment entry is a URL string, a local path string (uploaded for you), or a dict with `url`/`path` plus optional `type`/`name`/`mimeType`.
 
 `aix.Session.search(...)` is the **only** listing route — there is no `agent.list_sessions()` and no `Session.list()`. Filters: `agent` (object or id), `status`, `user_id`, `created_after` / `created_before` (datetime or ISO str), `memory_enabled`, `page_number` (0-based), `page_size` (20). It returns a `Page`, but the backend still answers with a bare JSON array, so the SDK synthesizes `page.total = len(results)` and `page_total = 1` — **`total` is the page size, not a real count**. The docs now claim `memory_enabled=True` returns sessions and `False` returns one-off runs; a previous field test found the SDK forwards `memoryEnabled` but the backend ignored it. Verify before relying on it.
 
@@ -175,7 +189,7 @@ Message management: `session.messages()`, `add_message(role, content, attachment
 
 - These run kwargs raise `ValueError` when combined with `session=`: `tasks`, `prompt`, `inspectors`, `history`, `variables`.
 - `query` must be a plain string, and a query or `attachments` is required.
-- `run_async(session=...)` posts the message and returns at once; wait with `agent.sync_poll(result.url)`. The poll does not know the session's budget, so pass `timeout=` for long runs.
+- `run_async(session=...)` raises `NotImplementedError` — session runs are sync-only.
 - Per-run overrides (`execution_params`, `criteria`, `evolve`, `identifier`, `run_response_generation`) alongside `session=` warn and **mutate and re-save the session's `executionConfig`**, affecting every later message on that session. The agent's own `budget` is seeded in the same way — it fills only the caps the session leaves unset — so a plain session run on a budgeted agent can emit that `UserWarning` and rewrite the session even when you passed no overrides at all. Expected; no action needed.
 
 For durable cross-session / cross-agent memory, use the Shared Memory tool — see `references/knowledge-memory.md`.
@@ -212,6 +226,8 @@ An unsaved skill raises `ValueError: All skills must be saved before saving the 
 
 `aix.File` is a **persistent** file or folder asset. Attach it once to an agent and every run can read it — no per-run upload. This is the opposite end from `attachments`, which are media for a single turn.
 
+> **Naming (0.3.0):** `aix.Resource` is a deprecated alias for `aix.File` (importing it emits a `DeprecationWarning`; `Resource is File` is `True`) — always write `aix.File`. Separately, `aix.Utility` is **gone** in 0.3.0; there is still no `aix.Pipeline` in v2.
+
 One class covers three sources: a local file, a **local directory uploaded as one asset with its full tree**, and a **public HTTP(S) URL streamed to the platform on `save()`**. The constructor performs no network calls — it only inspects the source and infers `name` and `file_type`; other URL schemes raise `ValidationError: Unsupported File URL scheme`.
 
 ```python
@@ -221,11 +237,14 @@ logo     = aix.File("https://example.com/assets/company-logo.png")  # fetched on
 
 notes.save(); handbook.save()
 notes.file_type   # aix.FileType.FILE | aix.FileType.FOLDER   (notes.is_dir is the shorthand)
-notes.is_temp     # True until a successful save()
-notes.id, notes.url, notes.path     # path = the encoded asset path, also accepted by get()
+notes.is_temp     # True until a successful save() — readable, but no longer settable
+notes.id, notes.path                 # path = the encoded asset path, also accepted by get()
+notes.get_signed_url(expires_in=None)   # short-lived URL for the bytes (replaces `.url`)
 ```
 
-`save()` walks a directory and uploads every descendant under one root asset, preserving nested paths and empty folders. Root File names must be unique within a team. Local-only attributes: `extension`, `size` (both `None` for URL and folder sources). The first arg is `source`, but `file_path=` is accepted as an alias (as is `File.create_from_file(path)`), so Skill-style code still works.
+`save()` walks a directory and uploads every descendant under one root asset, preserving nested paths and empty folders. Root File names must be unique within a team. Local-only attributes: `extension`, `size` (both `None` for URL and folder sources).
+
+> **0.3.0 removed the Skill-style aliases.** The first and only positional arg is `source`: `file_path=` is **no longer an alias** (`File(file_path="a.txt")` raises `ValidationError: File requires a source, name, or backend ID`) and `File.create_from_file()` is gone. `relative_path` is gone. `is_temp` can no longer be passed to the constructor — `File("a.txt", is_temp=True)` raises `TypeError` ("the upload flow has no way to honor a caller's temp-vs-permanent choice"); it survives as a read-only attribute, and `FileUploader.upload(is_temp=True)` still takes it. Old `file_path=` code written against 0.2.48 breaks loudly on upgrade.
 
 ```python
 folder = aix.File.get(handbook.id)        # or an encoded asset path, or an instance id
@@ -250,9 +269,11 @@ agent.save()
 aix.Agent.get(agent.id).files        # ['6a3f…334', '6a3f…338']
 ```
 
-At run time the agent reads attached Files with built-in file tools under a `reference_files/` folder — **say so in `instructions`** ("read the reference files attached to you before you answer") or it will often answer without opening them. Attaching a folder gives the agent every file inside it.
+At run time attached Files appear to the agent as a **read-only `agent_files/` folder** (renamed from `reference_files/` in the 0.3.0 docs). An agent with no file tools of its own is given read-only tools to list, read and search them; it cannot change or delete them. Attaching a folder gives the agent every file inside it.
 
-**Known limits:** there is **no `File.delete()`** in the SDK (confirmed — `delete` is absent from the class); `File.url` can be `None`, so read contents with `download()`; and a file **id is not accepted as a run input** — `run(attachments=[…])` takes URLs or local files (`Path(...)` / `{"path": ...}`) only.
+The agent reads only what a question needs: for a specific question it *searches* the files and pulls in the matching lines, so a large file does not fill the run context. A whole-file question ("summarize the handbook") makes it read everything, and that text then rides along in every later step — with large files add *"Search attached files before reading them in full"* to `instructions`, or use a knowledge base instead (`references/knowledge-memory.md`). Explicitly telling it to read its attached files is no longer required, but naming them in `instructions` still routes better.
+
+**Known limits (both reversed in 0.3.0 — re-verified):** `File.delete()` **now exists** (it refuses a non-root child, since the backend has no endpoint for one — delete the root asset instead). And `File.url` is **gone entirely**: the backend's file responses never carried a stable URL, so ask for one on demand with `get_signed_url(expires_in=None)`, or read the bytes with `download()`. A **saved `aix.File` is now accepted as a run input** — `run(attachments=[…])` takes a URL, a local path or `Path`, a dict, or a saved `File` (new in 0.3.0; a bare asset **id** string is still not resolved).
 
 ## Triggers (scheduled / event-driven runs)
 
@@ -345,6 +366,55 @@ team = aix.Agent(name="Lead Gen Team", description="Generates and qualifies lead
 team.save(save_subcomponents=True)
 ```
 
+## Static graph (explicit node / edge orchestration)
+
+**New in 0.3.0** — the largest genuinely new capability in the release, and SDK-only (no user-facing docs page yet; only the `aixplain.v2.graph` API reference). Where `tasks` gives an ordered DAG of instructions, a `graph` pins the run to named nodes wired by edges, with branching on graph state. Everything below is verified by introspection and local validation; nothing here has been run against the platform.
+
+```python
+from aixplain.v2.graph import Graph, AgentNode, Edge, Condition, StaticGraphStrategy
+
+research = AgentNode(name="research", agent_name="Researcher",
+                     agent_prompt="Gather facts with citations.", output_key="findings")
+write    = AgentNode(name="write", agent_name="Writer",
+                     input_key="findings", output_key="report")
+
+team = aix.Agent(
+    name="Graph Research Team", description="Researches a topic, then writes it up",
+    agents=[researcher, writer],
+    graph=Graph(entry_point=research, nodes=[research, write],
+                edges=[Edge(source=research, target=write)]),
+    strategy=StaticGraphStrategy(max_iterations=20),   # optional; auto-created if omitted
+)
+team.save(save_subcomponents=True)
+```
+
+Node types (all share `name`, `node_id`, `input_key` / `output_key`, `input_mapping` / `output_mapping`, `timeout`, `retry_policy`, `metadata`):
+
+| Node | Required field | Notes |
+|---|---|---|
+| `AgentNode` | `agent_name` | Hands the step to a subagent **by name**; also `agent_prompt`, `share_session`. |
+| `LLMNode` | `model` | Plus `temperature` (0–2), `max_tokens`, `system_prompt`, `messages`. |
+| `ToolNode` | `tool_name` | Plus `tool_args`, `arg_mapping`, `result_key`. |
+| `ScriptNode` | `script` | Must run in the sandbox — `sandbox=False` raises `ValidationError`. |
+| `ConditionalNode` | `condition` | Same sandbox rule. |
+| `InspectorNode` | `inspector_type` | The name must match an inspector declared on `agent.inspectors`, or save fails. |
+| `RawNode` | `node_type` + `raw` | Escape hatch for a node shape the SDK does not model. |
+
+`Edge(source, target, condition=Condition(key, operator, value), label=)`. Operators are `eq`, `ne`, `gt`, `gte`, `lt`, `lte`; ordering operators need a number or string.
+
+**Validation (runs locally, before any network call):**
+
+- `entry_point` must name a node in `nodes`; node ids must be unique; every node must be reachable from the entry point (orphans are rejected).
+- A node may have **at most one unconditional outgoing edge**, conditional edges must come *before* that fallback, and any node with conditional edges **must** have an unconditional fallback.
+- Duplicate conditions on one source are rejected. Cycles need `allow_cycles=True` (with `max_loop_iterations`).
+- Setting `strategy` or `graph_version` **without** a `graph` raises `ValidationError`; clearing `graph` clears both.
+
+> **Gotcha — pass node *objects*, not names.** `node_id` defaults to the node's `name` plus a random suffix (`research` → `research-b5cb17ec`), so a hand-written `Edge(source="research", …)` references an unknown node and fails validation. Pass the `AgentNode` objects to `entry_point`, `nodes` and `Edge`, or set `node_id=` yourself.
+
+> **Gotcha — one budget, not two.** Setting both `agent.budget` and `strategy.budget` emits a `UserWarning` and sends them as two separate caps. Set one.
+
+`graph` and `strategy` are excluded from `to_dict()` and are decoded leniently from backend responses, so an agent carrying a graph the SDK cannot model is still fetchable — but re-check them after `save()`, the same way you re-check `agent.llm`.
+
 ## Update a deployed agent
 
 Deployed agents are mutable — never recreate one to change behaviour. Load it, mutate fields, and `save()`; the agent ID, history, and external references stay intact.
@@ -381,7 +451,7 @@ config = agent.to_dict()     # full config: name, description, instructions, out
 subs   = agent.subagents     # subagent objects for a team — recurse the same way
 ```
 
-Then map those fields to constructor args and emit a `.py` that loads the key from `AIXPLAIN_API_KEY` and rebuilds the agent: `aix.Agent(name=..., description=..., instructions=..., tools=[aix.Tool.get(...)], llm=..., output_format=...)` (recreate inspectors per `references/governance.md`), ending with `.save()`. This gives the user a reproducible, version-controllable definition of a Studio-built or previously-deployed agent.
+Then map those fields to constructor args and emit a `.py` that loads the key from `AIXPLAIN_API_KEY` and rebuilds the agent: `aix.Agent(name=..., description=..., instructions=..., tools=[aix.Tool.get(...)], llm=..., output_format=...)` (recreate inspectors per `references/governance.md`), ending with `.save()`. This gives the user a reproducible, version-controllable definition of an agent built in aixplain Desktop or previously deployed.
 
 ## List & inspect
 
@@ -400,16 +470,20 @@ print(agent.name, agent.status, agent.tools)
 | Multi-turn agent has no memory | You passed `session_id=` — it is silently dropped. Use `session=` with an `aix.Session`. |
 | `ValueError: session=… runs do not support legacy run kwargs` | Drop `tasks`/`prompt`/`inspectors`/`history`/`variables`, or run without a session. |
 | Answer cut short | Raise `agent.max_tokens` (default 2048), then `save()`. |
-| `model response was cut off because the maximum token limit was reached` | The output cap was reached. Raise `agent.max_tokens`, then `save()`. `llm.inputs.max_tokens` has no effect on `agent.run()`. |
+| `model response was cut off because the maximum token limit was reached` | Different cause: the **LLM's** own cap. Set `llm.inputs.max_tokens`, re-assign `agent.llm`, then `save()`. |
 | `model.Invalid id` on save | `llm` or `planner` got an asset *path* string. Pass `aix.Model.get(path)` or a model id. |
 | `… must be saved before saving the agent` (subagents) | Save the team with `team.save(save_subcomponents=True)`. |
 | Agent ignores a tool | Inspect `r.data.steps`; sharpen the tool's `name`/`description` and the agent's `instructions`. Keep total tool params low. |
 | Team subagent never used | Make each subagent `description` distinct and self-describing — the parent cannot see its tools. In structured mode confirm task assignment. |
-| Agent has Files attached but ignores them | Tell it to in `instructions` — attached files surface as `reference_files/`, and the agent often answers without opening them. |
+| Agent has Files attached but ignores them | Name them in `instructions` — attached files surface as a read-only `agent_files/` folder (was `reference_files/`). |
+| A big attached file eats the run's context | Whole-file questions make the agent read everything. Add "Search attached files before reading them in full" to `instructions`, or move the corpus to a knowledge base. |
+| Run succeeded but the answer looks truncated | Check `r.warnings` — `MAX_ITERATIONS_REACHED` / `BUDGET_EXCEEDED` are reported there, not in `r.status`. |
+| `ValidationError: Agent strategy and graph_version cannot be set without a graph` | Set `graph=` too, or drop `strategy` / `graph_version`. |
+| Graph edge "references an unknown node" | You passed a node *name* string. `node_id` carries a random suffix — pass the node objects, or set `node_id=` yourself. |
 | `UserWarning: Per-run execution overrides (budget …) were passed alongside session` | Expected: the agent's budget is being copied into the session's stored `executionConfig`. No action needed. |
 | Tasks run out of order | Declare every `dependencies` edge — missing edges are the usual cause. |
 | LLM reverted to the default (GPT-5.4) | Field-verified: `save()` can reset `agent.llm`. Re-read `agent.llm` **after** every save and re-assign + re-save if it drifted. |
-| Run blew past `budget.max_cost` | Field-verified: `max_cost` is persisted but **not enforced**. Bound runs with `max_duration_seconds` / `max_iterations`. |
+| Run blew past `budget.max_cost` | Enforcement is **unresolved** (field test says no, 0.3.0 docs say yes — see the `max_cost` note above). Bound runs with `max_duration_seconds` / `max_iterations`. |
 | `ValueError: All files must be saved before saving the agent` | `save()` each `aix.File` first — constructor `files=` takes saved assets only. |
 | Agent can't see a file you passed to `run()` | Run-time `files=` is a deprecated alias for per-run `attachments`. For permanent material use constructor `files=` (see Files). |
 | JSON rejected `AX-VAL-1000` | Need `output_format="json"` + `expected_output` + `run_response_generation=True`. |

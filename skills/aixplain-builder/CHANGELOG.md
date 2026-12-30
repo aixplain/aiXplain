@@ -6,6 +6,52 @@ Maintained with `tooling/refresh_skill.py` (see `tooling/README.md`): `check` de
 
 ---
 
+## 2026-12-30 — SDK 0.3.0, aixplain Desktop, and two snippets that crashed
+**SDK 0.2.48 → [`0.3.0`](https://github.com/aixplain/aiXplain)** · **docs [`08b299e`](https://github.com/aixplain/sdk-documentation/commit/08b299e)** · 57 doc changes, 20 API diffs
+
+The first refresh driven partly by an **end-to-end test against PROD** rather than by docs alone. That test found two snippets in this skill that fail the moment a user runs them — the kind of defect no amount of signature introspection catches.
+
+### Fixed — two snippets that failed in a live run
+- **The knowledge-base search example raised `KeyError: 'id'`.** `search` records carry only `text`, `score` and `metadata`; the id lives on the **`query`** action. Both examples now use `query`, and the `search` vs `query` distinction is called out at the top of the actions table. Upstream fixed the same bug in their docs ([`bb0935d`](https://github.com/aixplain/sdk-documentation/commit/bb0935d)); for anyone stuck on `search`, the id can also be recovered from `metadata.splitter_metadata.source_id` / `split_id`.
+- **The translation example returned 403.** `google/cloud-translation` fails `PERMISSION_DENIED` on PROD through both the SDK and MCP, with multiple keys, while still listed as onboarded. Replaced with `aws/amazon-translate/aws`, which the test ran successfully.
+
+### Changed — Studio is being replaced by aixplain Desktop
+Agents are now opened and edited in **aixplain Desktop** (Agents → select the agent) or through **aixplain One**; API keys live at Settings → API keys. Confirmed by the docs ([`925af39`](https://github.com/aixplain/sdk-documentation/commit/925af39), [`dfa8b03`](https://github.com/aixplain/sdk-documentation/commit/dfa8b03)), not just by the product report. Studio pointers remain **only** where no Desktop equivalent is confirmed — pipelines, fine-tuning, benchmarking, the Evolver, and the knowledge-base connect dialog — each marked as such.
+
+### Added — new in SDK 0.3.0 (all with usage examples)
+- **Static graph orchestration** — `Agent(graph=…, graph_version=…, strategy=…)` over the new `aixplain.v2.graph` module (`AgentNode`, `Edge`, `Condition`, `ConditionalNode`). The largest new capability in 0.3.0; see `references/agents.md` for the node table, validation rules, and the two gotchas (node ids get a random suffix, so pass node objects; and beware the double budget).
+- **Knowledge-base reranking** — new `rerank.*` defaults via `set_defaults` / `get_defaults`, with the 128k-token candidate budget. Note it is **index-wide shared state** with no per-search override, and that `score` changes meaning once reranking is on. Reachable only through the untyped `index.run(action=…)` pass-through — there is no typed SDK surface.
+- `aix.SplittingOptions` (`WORD` / `SENTENCE` / `PASSAGE` / `PAGE` / `LINE`) supersedes bare `split_by` strings.
+- `Tool(code=…)` now accepts a **callable**, not just a string — the migration path off the removed `aix.Utility`.
+- `File.delete()` and `File.get_signed_url()`; `Metric.get_many()` / `Skill.get_many()`; the APIKey limit setters and `APIKey.list()`.
+- `output_format` and `context_overflow_strategy` are now typed `Literal`s, so valid values are discoverable rather than guesswork.
+
+### Removed / breaking in 0.3.0
+- **`aix.Utility` is gone.** Wrap Python functions with `aix.Tool` instead.
+- **`aix.Resource` is deprecated** in favour of `aix.File` (`Resource is File` is `True`, and it emits a `DeprecationWarning`).
+- **`File.url` no longer exists** → `get_signed_url()`. `File.create_from_file()`, the `file_path=` alias and `relative_path` are gone, and `File.__init__` no longer takes `is_temp` — though `FileUploader.upload(..., is_temp=True)` still does, so the upload recipe is unchanged.
+- **v1 is removed.** `0.2.48` was the last release shipping it; `aixplain.factories` imports now raise `ModuleNotFoundError`.
+
+### Fixed — things this skill had wrong
+- Attached files appear as a read-only **`agent_files/`** folder, not `reference_files/`.
+- The claim that MCP tools **cannot** be deleted from the SDK was overstated. `Tool` overrides none of `delete` / `before_delete` / `build_delete_payload`, the path is identical in 0.2.48 and 0.3.0, and `"Asset is not a utility"` appears nowhere in the SDK — so it is backend-side and version-dependent. Now scoped accordingly, with the REST call kept as a fallback.
+- **The deployment taxonomy was materially wrong.** Dedicated is an option of the **managed cloud**, not of Private; private containers run on **CPUs** (GPU nodes only to host your own models); and the assertion that aiXplain staff have **no** access was incorrect — staff reach the environment only when you grant it, for install, update and patch.
+- `aixplain.v2.exceptions.TimeoutError` **does** subclass the builtin, so a plain `except TimeoutError:` catches it (the docs say otherwise). The old `execution_params={"max_time": 900}` double-workaround is **obsolete** on 0.3.0 — the SDK no longer sends a `maxTime: 300` default.
+- The Marketplace Search MCP endpoint is `models-mcp.aixplain.com`; older unlisted copies point at the DEV host, which will not serve a PROD key.
+- Marketplace search is keyword-based: **sentence-style queries return nothing** (`speech to text model that supports arabic` → 0 results; `speech to text arabic` → 10). Use 2-4 keywords.
+
+### Known and unresolved
+- **`aix.EvolveType`** (`MAJOR` / `MINOR` / `PATCH`) is exported but **inert** — it appears only in its own definition and re-exports; nothing consumes it. `evolve=` *is* a real run kwarg (declared on the `AgentRunParams` TypedDict, hence absent from `run()`'s visible signature) typed as a bare `str`, but the backend's schema is unverifiable from here. Don't build code around the enum.
+- **`Budget.max_cost` enforcement is contested**: our field test found it accepted, persisted and ignored; the 0.3.0 docs show it blocking with `BLOCKED_BY_BUDGET`. Nothing in the SDK settles it. Bound runs with `max_duration_seconds` / `max_iterations` until retested.
+- **`Metric.create()` still scores an empty string** (`give_metric_input()` returns `''` because every branch sits behind a flag defaulting to `False`) — re-confirmed unfixed on 0.3.0. Reported upstream as aiXplain#1170.
+
+### Tooling — two silent failures fixed in the refresh pipeline
+Both were "a check that cannot fail", and both had been quietly degrading earlier reports:
+- **The documentation diff was not running.** The docs repo rewrote its history, pruning the recorded baseline commit. `docs_diff` treated that as a shallow clone and fell back to listing *every* tracked file with status `?` — which the summary then reported as "204 doc changes". The real figure was 57. A missing baseline is now resolved by date and announced loudly, or reported as `UNKNOWN`; it can no longer masquerade as a result.
+- **`snapshot-sdk` was baselining the wrong SDK.** The re-exec into the repo venv listed `snapshot-sdk` among its modes, but the mode returned *before* reaching it, so the baseline was written from the installed PyPI wheel. It would have recorded 0.2.48 while the skill targeted 0.3.0. The mode now runs after the re-exec and prints which interpreter it snapshotted.
+
+---
+
 ## 2026-10-29 — Tracing, and the docs restructure
 **SDK 0.2.48** (unchanged) · **docs [`04d8c08`](https://github.com/aixplain/sdk-documentation/commit/04d8c08)** · 54 doc changes, 0 API drift
 
