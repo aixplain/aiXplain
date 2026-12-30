@@ -27,7 +27,11 @@ model = aix.Model.get("openai/gpt-4o-mini/openai")
 model = aix.Model.get("669a63646eb56306647e1091")
 ```
 
-The canonical asset path is three segments — `<developer>/<slug>/<host>` — and it is what `m.path` returns and what the docs now use everywhere. Full declared search filters: `query host developer vendors functions source_languages target_languages is_finetunable saved status ownership sort_by sort_order page_number page_size`.
+The canonical asset path is three segments — `<developer>/<slug>/<host>` — and it is what `m.path` returns and what the docs now use everywhere. Full declared search filters: `query host developer path vendors functions source_languages target_languages is_finetunable saved status ownership sort_by sort_order page_number page_size` (`path` is a **prefix** filter, e.g. `path="openai/gpt-4"`; `q` is the wire name for `query`, not a second filter).
+
+> **Keep queries to 2-4 keywords — sentence-style queries return nothing.** Measured on PROD: `speech to text model that supports arabic` → **0 results**; `speech to text arabic` → **10**; `arabic speech` → **10**. The backend matches keywords, not meaning, so strip filler like "model", "that", "supports" *before* the first search rather than retrying after an empty page. If the `marketplace-search` MCP tools are available they're the faster path for browsing the catalog; otherwise use `aix.Model.search()` / `aix.Tool.search()`.
+
+Three read-only capability flags let you screen a model without a trial run: `model.supports_streaming`, plus — new in 0.3.0 — `model.supports_tool_calling` and `model.supports_structured_output`. Both new ones are *inferred* from the model's declared params (`tools`/`tool_choice` and `response_format`), so they return `False` for a non-LLM and `None` when the params haven't loaded — test `is True`, not truthiness.
 
 ## Run
 
@@ -42,7 +46,7 @@ print(r.run_time, r.used_credits)  # seconds, credits charged
 print(r.asset)     # {"assetId": "669a63646eb56306647e1091", "id": "openai/gpt-4o-mini/openai"}
 ```
 
-Full `ModelResult`: `status completed error_message url result supplier_error data _raw_data details run_time used_credits usage asset`. Alongside the model's own inputs, `run`/`run_async`/`run_stream` accept `timeout`, `wait_time`, `run_retries`, `run_retry_wait`, `api_key`, `resource_path`, `stream`, and — new in 0.2.48 — `session_id` / `agent_name` on a plain model run.
+Full `ModelResult`: `status completed error_message url result supplier_error data _raw_data details run_time used_credits usage asset`. Alongside the model's own inputs, `run`/`run_async`/`run_stream` accept `timeout`, `wait_time`, `run_retries`, `run_retry_wait`, `api_key`, `resource_path`, `stream`, and — since 0.2.48 — `session_id` / `agent_name` on a plain model run. ⚠️ Both are **correlation headers only** (`x-session-id`, `x-agent`): the SDK strips them from the input payload and the run URL, so `session_id=` on a model run buys you tracing, **not** conversation memory. For memory, run through an agent with `session=` (`references/agents.md`).
 
 **Input types** (the right keyword depends on the model — inspect with `model.inputs.keys()`). `run()` is keyword-only; there is no positional argument:
 
@@ -55,7 +59,7 @@ Full `ModelResult`: `status completed error_message url result supplier_error da
 | Structured | `model.run(text="...", context="...")` |
 | Multimodal | `model.run(data=[{"role": "user", "content": [...]}])` — see below |
 
-> Image/audio/video inputs are **not** supported on-prem. Size/format limits vary by vendor — check the model's Studio page.
+> Image/audio/video inputs are **not** supported on-prem. Size/format limits vary by vendor — check the model's Marketplace page.
 
 ### Streaming
 
@@ -154,9 +158,12 @@ For a **local** audio file, upload it first (see `references/deployment-access.m
 ## Translation
 
 ```python
-t = aix.Model.get("google/cloud-translation")
-print(t.run(text="Hello, how are you?", sourcelanguage="en", targetlanguage="es").data)
+r = aix.Model.get("aws/amazon-translate/aws").run(
+    text="Good morning", sourcelanguage="en", targetlanguage="ar")
+print(r.data)   # صباح الخير
 ```
+
+> ⚠️ **Don't use `google/cloud-translation/google` (`66aa869f6eb56342c26057e1`) — it is currently broken on PROD.** Verified 2026-12-29: it returns `PERMISSION_DENIED` (403) from `translate.googleapis.com` through both the SDK and the marketplace-search MCP `run` action, with two different API keys, even though the Marketplace still lists it as `onboarded`. The docs still use it in their translation and model-as-a-tool examples — ignore that and use Amazon Translate above, which ran successfully on the same inputs.
 
 ## Chat history & multimodal image input
 
@@ -200,16 +207,19 @@ New in 0.2.48: a registered backend asset (`sdk/file-asset`), distinct from the 
 
 ```python
 f = aix.File(source="/path/audio.mp3", name="audio")   # source may be a local path, a local DIR, or an http(s) URL
-f.save()                                               # uploads, registers, populates f.id / f.url
-print(f.url, f.id, f.size, f.extension, f.status)
+f.save()                                               # uploads, registers, populates f.id
+print(f.id, f.size, f.extension, f.status)
+print(f.get_signed_url())                              # byte URL on demand (expires_in=secs; default 1h, max 7d)
 
-aix.File.create_from_file("/path/audio.mp3")           # classmethod alias for the constructor
 aix.File.get("<id-or-encoded-path>", recursive=True)
-aix.File.search(query=None, page_number=0, page_size=20)   # -> Page[File]
+aix.File.search(query=..., file_type=..., parent_id=..., ownership=..., page_number=0, page_size=20)   # -> Page[File]
 f.download("/local/dest")                              # folders come down as a single ZIP
+f.delete()
 ```
 
-Other fields: `description path source file_type is_temp children parent_id relative_path tags privacy whitelist created_at updated_at`; properties `file_path` (alias of `source`), `is_dir`, `encoded_id`, `is_deleted`, `is_modified`. `FileType` is `FILE | FOLDER`; `privacy` defaults to private.
+Other fields: `description path source file_type is_temp children parent_id tags privacy whitelist created_at updated_at`; properties `is_dir`, `encoded_id`, `is_deleted`, `is_modified`. `FileType` is `FILE | FOLDER`; `privacy` defaults to private.
+
+> ⚠️ **Changed in 0.3.0** (verified against the installed SDK, ahead of the docs): **there is no `File.url` field at all** — the backend's file-asset responses never carry a stable URL — so call `f.get_signed_url()`, which raises on an unsaved File and on a folder (use `download()` for those). `File.delete()` now **exists**; it did not in 0.2.48. Removed: `File.create_from_file()`, the `file_path=` constructor alias, and the `relative_path` field.
 
 > ⚠️ `File(..., is_temp=True)` does **not** keep the asset temporary: `save()` always uploads through the temp-url endpoint, registers a permanent `file-asset` record, then forces `is_temp = False`. For a genuinely throwaway URL use `FileUploader.upload(..., is_temp=True, return_download_link=True)`. An `http(s)` `source` is re-hosted through an SSRF-guarded fetch (every redirect target re-validated, presigned `PUT` with redirects disabled) — a supported way to re-host a remote file.
 

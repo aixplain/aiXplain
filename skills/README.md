@@ -26,7 +26,7 @@ The agent reads `SKILL.md` first and pulls in the reference files only when it n
 
 | Skill | Description |
 |-------|-------------|
-| [aixplain-builder](./aixplain-builder) | Build, run, and deploy anything on aiXplain across the full v2 SDK — direct model inference (LLMs, Whisper/speech, translation, vision, embeddings), single & team agents, knowledge bases/RAG, tools & integrations (Slack, Gmail, databases, MCP, custom Python), runtime governance/inspectors, memory, and REST/JS/OpenAI-compatible access. Ships a self-update pipeline (`tooling/`) that re-syncs the skill with the docs + SDK. |
+| [aixplain-builder](./aixplain-builder) | Build, run, and deploy anything on aiXplain across the full v2 SDK — direct model inference (LLMs, Whisper/speech, translation, vision, embeddings), single & team agents, knowledge bases/RAG, tools & integrations (Slack, Gmail, databases, MCP, custom Python), runtime governance/inspectors, memory, and REST/JS/OpenAI-compatible access. Kept in sync with the docs + SDK by a self-update pipeline that lives in the builder repo; see `CHANGELOG.md` for what changed in each release. |
 | [aixplain-skill-builder](./aixplain-skill-builder) | Create, test, and publish skills — local Koder skills (`SKILL.md` folders Koder's coding agent loads) or aiXplain platform skills that agents use, optionally bundling their own tools. Guides the description that makes a skill route, and ships `scripts/skill_tool.py` to scaffold and validate a skill. |
 
 > More skills coming soon. See [Contributing](#contributing) to add one.
