@@ -1,6 +1,6 @@
 # Pattern cookbook
 
-Canonical, copy-pasteable recipes. All assume the setup in SKILL.md (`aix = Aixplain(api_key=...)`). Pick the closest pattern, then adapt. Always scope `allowed_actions`, and prefer searching the marketplace over hardcoding IDs.
+Canonical, copy-pasteable recipes. All assume the setup in SKILL.md (`aix = Aixplain(api_key=...)`). Pick the closest pattern, then adapt. Always scope `allowed_actions`, and prefer searching the marketplace over hardcoding IDs — keep those queries to **2-4 keywords**, since sentence-style queries return nothing (`references/models.md § Discover`).
 
 > Integrations are identified by their three-segment **asset path** (`<developer>/<slug>/<host>`) throughout — that is what the docs now use everywhere. The hex asset IDs still resolve, so old code keeps working.
 
@@ -85,7 +85,15 @@ guard = aix.Inspector(name="safety", description="Block unsafe output",
             "prompt": "Fail if the response is unsafe or off-policy; otherwise pass."})
 team = aix.Agent(name="Guarded", description="...", agents=[worker], inspectors=[guard])
 team.save(save_subcomponents=True)
+
+r = team.run("Write a product description for our kitchen knives.")
+if r.data.governance.get("status") == "BLOCKED_BY_INSPECTOR":
+    print("Blocked:", r.data.governance.get("reason"))
+else:
+    print(r.data.output)
 ```
+A blocked run still returns `r.status == "SUCCESS"` with the critique as its output — read the verdict from `r.data.governance`, never from `r.status`.
+
 Or skip authoring one and attach a managed marketplace guardrail:
 ```python
 guard = aix.Inspector.get("aws/detect-prompt-attacks-guardrail/aws")   # aix.Inspector.search("guard")
@@ -96,12 +104,16 @@ agent.save()
 ## 7. MCP integration agent
 Use a remote MCP server's tools.
 ```python
-mcp = aix.Tool(integration="aixplain/mcp-server", name="Web Fetch MCP",
-               config={"url": "https://remote.mcpservers.org/fetch/mcp"})
-mcp.save(); mcp.allowed_actions = ["fetch"]
-agent = aix.Agent(name="Fetcher", description="Fetches and summarizes web pages", tools=[mcp])
+mcp = aix.Tool(integration="aixplain/mcp-server", name="DeepWiki MCP",
+               description="Reads the documentation wiki of a public GitHub repository.",
+               config={"url": "https://mcp.deepwiki.com/mcp"})
+mcp.save(); mcp.allowed_actions = ["read_wiki_structure"]
+agent = aix.Agent(name="Repository Guide", description="Explains how GitHub repos are organized",
+                  instructions="Read the repository's wiki with the MCP tool before answering.",
+                  tools=[mcp])
 agent.save()
 ```
+Any Streamable-HTTP MCP server works — swap the `url`, then scope `allowed_actions` to the actions you need. (DeepWiki is the docs' current example and ran clean on PROD.)
 
 ## 8. Integration agent
 (Canonically renamed from "Commercial integration agent".) Act in Slack/Gmail/Salesforce/etc. OAuth flow in `references/tools-integrations.md`.

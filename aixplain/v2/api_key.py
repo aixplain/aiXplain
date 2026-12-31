@@ -4,12 +4,14 @@ This module provides classes for managing API keys and their rate limits
 using the V2 SDK foundation with proper mixin usage.
 """
 
+import logging
 import re
 from dataclasses import dataclass, field
 from dataclasses_json import dataclass_json, config as dj_config
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Iterable, List, Optional, Union, Any, TYPE_CHECKING
+from numbers import Integral
+from typing import Dict, Iterable, List, Optional, Set, Union, Any, TYPE_CHECKING
 from typing_extensions import Literal, TypedDict
 
 from .resource import (
@@ -24,9 +26,12 @@ from .resource import (
     BaseDeleteParams,
 )
 from .exceptions import APIError, ResourceError, ValidationError
+from .plain_data import coerce_enum
 
 if TYPE_CHECKING:
     from .core import Aixplain
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_model(model: Any) -> str:
@@ -46,6 +51,72 @@ def _resolve_model(model: Any) -> str:
     return str(model)
 
 
+def _resolve_model_path_to_id(context: Any, path: str) -> str:
+    """Resolve an exact model path (``developer/model/host``) to its model ID.
+
+    Raises:
+        ValidationError: If the path is malformed, unknown, or does not match
+            the resolved model's path exactly.
+    """
+    try:
+        if len(path.split("/")) != 3 or not all(path.split("/")):
+            raise ValidationError("Use an exact model path (developer/model/host) or a model ID")
+        resolved = context.Model.get(path)
+        if not isinstance(resolved.path, str) or resolved.path.casefold() != path.casefold():
+            raise ValidationError("Model path did not match exactly; use a model ID instead")
+        return resolved.id
+    except Exception as exc:
+        raise ValidationError(
+            f"Could not resolve model path '{path}': {exc}. "
+            "Use a valid model path (e.g. 'openai/gpt-4o-mini/openai') or a model ID."
+        ) from exc
+
+
+def _model_path_cache(context: Any) -> Dict[str, str]:
+    """Return the per-context model-ID-to-path cache (created on first use)."""
+    if context is None:
+        return {}
+    cache = getattr(context, "_model_path_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        context._model_path_cache = cache
+    return cache
+
+
+def _model_ref_candidates(context: Any, model: Any, resolve: bool = True) -> Set[str]:
+    """Return every identifier a model reference may be stored or reported under.
+
+    The backend reports and stores model IDs, while callers may pass an ID, a
+    path or a ``Model`` -- and a limit fetched in this process may carry the
+    path restored from the context cache. The result holds the reference's own
+    ID and path, anything the cache maps them to, and -- when only a path is
+    known and *resolve* is set -- the ID the path resolves to.
+
+    Raises:
+        ValidationError: If a path has to be resolved and cannot be.
+    """
+    refs: Set[str] = set()
+    if isinstance(model, str):
+        refs.add(model)
+    else:
+        for attr in ("id", "path"):
+            value = getattr(model, attr, None)
+            if isinstance(value, str) and value:
+                refs.add(value)
+    if not refs:
+        refs.add(str(model))
+    cache = _model_path_cache(context)
+    for model_id, path in list(cache.items()):
+        if model_id in refs or path in refs:
+            refs.update((model_id, path))
+    if resolve and context is not None and all("/" in ref for ref in refs):
+        path = next(iter(refs))
+        model_id = _resolve_model_path_to_id(context, path)
+        cache[model_id] = path
+        refs.add(model_id)
+    return refs
+
+
 class TokenType(Enum):
     """Token type for rate limiting."""
 
@@ -54,24 +125,13 @@ class TokenType(Enum):
     TOTAL = "total"
 
 
-#: HTTP statuses on the by-ID fetch that mean "this argument is not a key ID".
-#: Anything else -- 401, 403, a 5xx, a dropped connection -- is a failure of the
-#: request and says nothing about the argument.
-#:
-#: Used only to choose which error to report once nothing has matched, never to
-#: decide whether to look. The fallback runs unconditionally: which status a
-#: backend returns for a non-ObjectId path segment is its business (a 500 would
-#: be unsurprising), and gating the lookup on this set would silently break
-#: ``get()`` by name the day that changed.
+#: By-ID statuses that indicate an unknown or invalid resource ID.
+#: Authentication and server failures are preserved if the listing also has no match.
 _NOT_AN_ID_STATUSES = frozenset({400, 404, 422})
 
-#: What a resource ID looks like: a 24-character hex ObjectId, as every ``id`` the
-#: backend issues is. Used to keep anything that is *not* one out of a request URL
-#: -- ``get()`` accepts a key value, and a key value in a path segment lands in
-#: access logs, proxies and error-tracking breadcrumbs. A non-matching argument is
-#: resolved from the listing first, and only reaches the by-ID endpoint once the
-#: listing has proved it is not a key on this account.
-_RESOURCE_ID = re.compile(r"[0-9a-fA-F]{24}")
+#: API keys use integer IDs; retain ObjectId routing for compatibility.
+#: Other arguments resolve from the listing to keep key values out of URLs.
+_RESOURCE_ID = re.compile(r"(?:[0-9]+|[0-9a-fA-F]{24})")
 
 
 def _mask(value: str) -> str:
@@ -89,13 +149,7 @@ def _coerce_token_type(value: Any) -> TokenType:
             ``TokenType(value)`` on its own raises a bare ``ValueError`` whose
             message does not say what is accepted.
     """
-    if isinstance(value, TokenType):
-        return value
-    try:
-        return TokenType(value)
-    except ValueError:
-        accepted = ", ".join(repr(member.value) for member in TokenType)
-        raise ValidationError(f"Unknown token_type {value!r}. Accepted values: {accepted}.") from None
+    return coerce_enum(value, TokenType, label="token_type")
 
 
 #: The string form of :class:`TokenType`, accepted anywhere the enum is. Spelled
@@ -155,9 +209,9 @@ _WIRE_ALIASES = {
 class APIKeyLimits:
     """Rate limits configuration for an API key.
 
-    Each dimension defaults to ``None``, meaning *unset*: it is left out of the
-    save payload entirely, so setting one dimension cannot disturb the other
-    three. A deliberate ``0`` is a distinct value and is sent as ``0``.
+    Each dimension defaults to ``None``, meaning *unset*: it is sent in the
+    save payload as the unrestricted sentinel ``-1``. A deliberate ``0`` is a
+    distinct value and is sent as ``0``.
 
     This is the internal representation, and stays usable directly --
     ``APIKeyLimits(token_per_minute=10_000)``. Callers who would rather not
@@ -174,10 +228,18 @@ class APIKeyLimits:
             ``"input"``, ``"output"``, ``"total"``.
     """
 
-    token_per_minute: Optional[int] = field(default=None, metadata=dj_config(field_name="tpm"))
-    token_per_day: Optional[int] = field(default=None, metadata=dj_config(field_name="tpd"))
-    request_per_minute: Optional[int] = field(default=None, metadata=dj_config(field_name="rpm"))
-    request_per_day: Optional[int] = field(default=None, metadata=dj_config(field_name="rpd"))
+    token_per_minute: Optional[int] = field(
+        default=None, metadata=dj_config(field_name="tpm", decoder=lambda value: None if value == -1 else value)
+    )
+    token_per_day: Optional[int] = field(
+        default=None, metadata=dj_config(field_name="tpd", decoder=lambda value: None if value == -1 else value)
+    )
+    request_per_minute: Optional[int] = field(
+        default=None, metadata=dj_config(field_name="rpm", decoder=lambda value: None if value == -1 else value)
+    )
+    request_per_day: Optional[int] = field(
+        default=None, metadata=dj_config(field_name="rpd", decoder=lambda value: None if value == -1 else value)
+    )
     model: Optional[str] = field(default=None, metadata=dj_config(field_name="assetId"))
     token_type: Optional[TokenType] = field(
         default=None,
@@ -207,6 +269,8 @@ class APIKeyLimits:
         """Validate that every *set* rate limit is non-negative."""
         for field_name in ("token_per_minute", "token_per_day", "request_per_minute", "request_per_day"):
             value = getattr(self, field_name)
+            if value is not None and (not isinstance(value, Integral) or isinstance(value, bool)):
+                raise ValidationError(f"{field_name} must be an integer")
             if value is not None and value < 0:
                 raise ValidationError(f"{field_name.replace('_', ' ').capitalize()} must be >= 0")
 
@@ -310,9 +374,15 @@ class APIKeyUsageLimit:
     """
 
     daily_request_count: Optional[int] = field(default=None, metadata=dj_config(field_name="requestCount"))
-    daily_request_limit: Optional[int] = field(default=None, metadata=dj_config(field_name="requestCountLimit"))
+    daily_request_limit: Optional[int] = field(
+        default=None,
+        metadata=dj_config(field_name="requestCountLimit", decoder=lambda value: None if value == -1 else value),
+    )
     daily_token_count: Optional[int] = field(default=None, metadata=dj_config(field_name="tokenCount"))
-    daily_token_limit: Optional[int] = field(default=None, metadata=dj_config(field_name="tokenCountLimit"))
+    daily_token_limit: Optional[int] = field(
+        default=None,
+        metadata=dj_config(field_name="tokenCountLimit", decoder=lambda value: None if value == -1 else value),
+    )
     model: Optional[str] = field(default=None, metadata=dj_config(field_name="assetId"))
 
 
@@ -379,6 +449,8 @@ class APIKey(
 
     # Core fields
     budget: Optional[float] = field(default=None)
+    # A timezone-aware datetime is sent as the same instant in UTC; a naive
+    # datetime is interpreted as UTC. A string is sent unchanged.
     expires_at: Optional[Union[datetime, str]] = field(default=None, metadata=dj_config(field_name="expiresAt"))
     key: Optional[str] = field(default=None, metadata=dj_config(field_name="accessKey"))
     is_admin: bool = field(default=False, metadata=dj_config(field_name="isAdmin"))
@@ -387,11 +459,19 @@ class APIKey(
     # exclude=lambda x: True prevents to_dict() from including these (we build payload manually)
     global_limits: Optional[APIKeyLimitsInput] = field(
         default=None,
-        metadata=dj_config(field_name="globalLimits", exclude=lambda x: True),
+        metadata=dj_config(
+            field_name="globalLimits",
+            exclude=lambda x: True,
+            decoder=lambda value: APIKeyLimits.from_dict(value) if value is not None else None,
+        ),
     )
     asset_limits: List[APIKeyLimitsInput] = field(
         default_factory=list,
-        metadata=dj_config(field_name="assetsLimits", exclude=lambda x: True),
+        metadata=dj_config(
+            field_name="assetsLimits",
+            exclude=lambda x: True,
+            decoder=lambda value: [APIKeyLimits.from_dict(entry) for entry in value or []],
+        ),
     )
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -434,8 +514,11 @@ class APIKey(
                     if existing.name == self.name:
                         self.id = existing.id
                         break
-            except Exception:
-                pass
+            except (APIError, ResourceError, OSError) as exc:
+                # Not fatal: _create() resolves a 422 name conflict by PUTting
+                # the caller's payload onto the existing key. Anything else
+                # (a programming error) propagates.
+                logger.warning("Could not look up an existing API key named %r: %s", self.name, exc)
         return None
 
     def build_save_payload(self, **kwargs: Any) -> Dict:
@@ -455,7 +538,12 @@ class APIKey(
 
         if self.expires_at:
             if isinstance(self.expires_at, datetime):
-                payload["expiresAt"] = self.expires_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                expires_at = self.expires_at
+                # Aware datetimes are sent as the same instant in UTC; naive
+                # datetimes are interpreted as UTC (documented on the field).
+                if expires_at.tzinfo is not None:
+                    expires_at = expires_at.astimezone(timezone.utc)
+                payload["expiresAt"] = expires_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             else:
                 payload["expiresAt"] = self.expires_at
 
@@ -469,7 +557,13 @@ class APIKey(
         return payload
 
     def _create(self, resource_path: str, payload: dict) -> None:
-        """Create the resource, falling back to lookup on name conflict (HTTP 422)."""
+        """Create the resource; on a name conflict (HTTP 422) update the existing key.
+
+        Upsert by name: when the name lookup in :meth:`before_save` could not
+        run, the POST conflicts and the caller's settings are PUT onto the
+        existing key -- the same outcome as a successful lookup. The existing
+        key's fields are never adopted in place of the caller's.
+        """
         try:
             super()._create(resource_path, payload)
         except (APIError, ResourceError) as e:
@@ -478,14 +572,12 @@ class APIKey(
             )
             if status != 422:
                 raise
-            for existing in self.list():
-                if existing.name == self.name:
-                    for f in self.__dataclass_fields__:
-                        if hasattr(existing, f):
-                            setattr(self, f, getattr(existing, f))
-                    break
-            else:
+            existing = next((key for key in self.list() if key.name == self.name), None)
+            if existing is None or not existing.id:
                 raise
+            self.id = existing.id
+            self._update(resource_path, {**payload, "id": existing.id})
+            return
         self._restore_model_paths()
 
     def _update(self, resource_path: str, payload: dict) -> None:
@@ -541,30 +633,32 @@ class APIKey(
         the cheapest path and the one that yields a fully hydrated resource. A
         name or a key value is resolved from a single listing *first*, so it
         never becomes a URL path segment -- a key value there would be recorded
-        by every access log and proxy on the way. Such an argument only reaches
-        the by-ID endpoint as a last resort, once the listing has established it
-        is not a key on this account.
+        by every access log and proxy on the way. Unknown names and key values
+        raise without a by-ID request.
 
         Args:
-            id: A key ID, a full key value, or a key name.
+            id: A key ID (string or integer), a full key value, or a key name.
             **kwargs: Forwarded to the underlying request.
 
         Returns:
             APIKey: The matching key.
 
         Raises:
+            ValidationError: If the argument is neither a string nor an integer ID.
             ResourceError: If nothing matches, or if a name or masked key value
                 matches more than one key.
             Exception: Whatever the by-ID fetch raised, if that failure was not a
                 verdict on the argument (an expired credential, a 5xx) and no
                 key matched the other two forms.
         """
-        if not isinstance(id, str) or _RESOURCE_ID.fullmatch(id):
+        if isinstance(id, Integral) and not isinstance(id, bool):
+            id = str(id)
+        if not isinstance(id, str):
+            raise ValidationError("API key lookup requires a string ID, key value, or name, or an integer ID")
+        if _RESOURCE_ID.fullmatch(id):
             try:
                 return super().get(id, **kwargs)
             except Exception as by_id_error:
-                if not isinstance(id, str):
-                    raise
                 # ``except ... as`` unbinds the name when the block ends, so keep
                 # a reference for the decision made after the fallback.
                 id_lookup_error = by_id_error
@@ -581,15 +675,6 @@ class APIKey(
         found = cls._resolve_from_listing(id, candidates)
         if found is not None:
             return found
-
-        if id_lookup_error is None:
-            # Not ID-shaped and absent from the listing, so it is not a live key
-            # of this account -- the by-ID endpoint is now safe to try, and is
-            # the only thing that would still find a key the listing omitted.
-            try:
-                return super().get(id, **kwargs)
-            except Exception as late_error:
-                id_lookup_error = late_error
 
         # Nothing matched. If the by-ID fetch failed for its own reasons rather
         # than because the argument was not an ID, that failure is the answer:
@@ -754,13 +839,13 @@ class APIKey(
             List of usage limit objects
         """
         self._ensure_valid_state()
-        resolved = _resolve_model(model) if model else None
+        candidates = _model_ref_candidates(self.context, model) if model else None
         path = f"{self.RESOURCE_PATH}/{self.encoded_id}/usage-limits"
         response = self.context.client.get(path)
 
         results = []
         for item in response:
-            if resolved is None or item.get("assetId") == resolved:
+            if candidates is None or item.get("assetId") in candidates:
                 results.append(APIKeyUsageLimit.from_dict(item))
         return results
 
@@ -779,13 +864,13 @@ class APIKey(
         if context is None:
             raise ResourceError("Context is required for API key operations")
 
-        resolved = _resolve_model(model) if model else None
+        candidates = _model_ref_candidates(context, model) if model else None
         path = f"{cls.RESOURCE_PATH}/usage-limits"
         response = context.client.get(path)
 
         results = []
         for item in response:
-            if resolved is None or item.get("assetId") == resolved:
+            if candidates is None or item.get("assetId") in candidates:
                 results.append(APIKeyUsageLimit.from_dict(item))
         return results
 
@@ -831,7 +916,8 @@ class APIKey(
             global_limits: Global rate limits. A dict on the user-facing field
                 names (see :class:`APIKeyLimitsDict`) or an :class:`APIKeyLimits`.
             asset_limits: Optional per-asset rate limits, in the same two forms
-            expires_at: Optional expiration datetime
+            expires_at: Optional expiration datetime. A timezone-aware datetime is
+                converted to UTC; a naive datetime is interpreted as UTC.
             **kwargs: Additional arguments passed to save()
 
         Returns:
@@ -869,7 +955,7 @@ class APIKey(
         fetched later via ``list()`` / ``get()`` can restore readable paths.
         """
         self._id_to_path: Dict[str, str] = {}
-        cache: Dict[str, str] = {}
+        cache = {path: model_id for model_id, path in self._get_path_cache().items()}
         for asset_limit in payload.get("assetsLimits", []):
             asset_id = asset_limit.get("assetId", "")
             if not asset_id or "/" not in str(asset_id):
@@ -877,17 +963,11 @@ class APIKey(
             if asset_id in cache:
                 asset_limit["assetId"] = cache[asset_id]
                 continue
-            try:
-                resolved = self.context.Model.get(asset_id)
-                cache[asset_id] = resolved.id
-                self._id_to_path[resolved.id] = asset_id
-                self._get_path_cache()[resolved.id] = asset_id
-                asset_limit["assetId"] = resolved.id
-            except Exception:
-                raise ValidationError(
-                    f"Could not resolve model path '{asset_id}'. "
-                    "Use a valid model path (e.g. 'openai/gpt-4o-mini/openai') or a model ID."
-                )
+            model_id = _resolve_model_path_to_id(self.context, asset_id)
+            cache[asset_id] = model_id
+            self._id_to_path[model_id] = asset_id
+            self._get_path_cache()[model_id] = asset_id
+            asset_limit["assetId"] = model_id
 
     def _restore_model_paths(self) -> None:
         """Replace resolved model IDs with the original user-provided paths.
@@ -911,20 +991,15 @@ class APIKey(
 
         Scoped per ``Aixplain`` instance so it doesn't bleed across clients.
         """
-        ctx = getattr(self, "context", None)
-        if ctx is None:
-            return {}
-        cache = getattr(ctx, "_model_path_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            ctx._model_path_cache = cache
-        return cache
+        return _model_path_cache(getattr(self, "context", None))
 
     def _validate_limits(self) -> None:
         """Validate the API key configuration."""
         if self.budget is not None and self.budget < 0:
             raise ValidationError("Budget must be >= 0")
         if self.global_limits:
+            if self.global_limits.model is not None:
+                raise ValidationError("global_limits cannot specify a model; use asset_limits instead")
             self.global_limits.validate()
         for limit in self.asset_limits:
             if limit.model is None:
@@ -938,30 +1013,23 @@ class APIKey(
                 self.global_limits = APIKeyLimits()
             setattr(self.global_limits, attr, value)
         else:
-            resolved = _resolve_model(model)
-            for limit in self.asset_limits:
-                if limit.model == resolved:
-                    setattr(limit, attr, value)
-                    return
-            raise ResourceError(f"Limit for model {resolved} not found in the API key")
+            context = getattr(self, "context", None)
+            # Try the cheap identifiers first; resolve a path over the network
+            # only when nothing matched locally.
+            for resolve in (False, True):
+                candidates = _model_ref_candidates(context, model, resolve=resolve)
+                for limit in self.asset_limits:
+                    if limit.model in candidates:
+                        setattr(limit, attr, value)
+                        return
+            raise ResourceError(f"Limit for model {_resolve_model(model)} not found in the API key")
 
     @staticmethod
     def _limits_to_api_dict(limits: APIKeyLimits, include_asset: bool = False) -> Dict:
         """Convert APIKeyLimits to a camelCase dictionary for API requests.
 
-        Every dimension is sent, with ``0`` standing in for one the caller never
-        set. That is the payload shape shipped before 0.3.0, and the backend
-        rejects anything less with a 500, so a partial write is not available to
-        send even though the SDK can now express one.
-
-        The in-memory distinction PROD-2917 asked for is unaffected: an unset
-        dimension is still ``None`` on :class:`APIKeyLimits`, ``validate()``
-        still skips it, and ``to_dict()`` still leaves it out. Only this
-        encoding fills the gaps.
-
-        **This is the one place to change** once the backend accepts a partial
-        limits payload -- and what ``0`` means to it is still unconfirmed, which
-        is why nothing here depends on the answer today.
+        Unset dimensions use the backend's unrestricted sentinel, ``-1``.
+        Explicit zero remains a blocking limit.
         """
         result: Dict[str, Any] = {}
         for wire_name, field_name in (
@@ -971,7 +1039,7 @@ class APIKey(
             ("rpd", "request_per_day"),
         ):
             value = getattr(limits, field_name)
-            result[wire_name] = 0 if value is None else value
+            result[wire_name] = -1 if value is None else int(value)
         result["tokenType"] = limits.token_type.value if limits.token_type else None
         if include_asset and limits.model:
             result["assetId"] = limits.model

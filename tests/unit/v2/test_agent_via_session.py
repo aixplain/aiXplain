@@ -9,6 +9,7 @@ through sessions. There is no `via_session` flag and no id-only `session_id=`;
 threads are managed through `aix.Session` and passed here.
 """
 
+import warnings
 from unittest.mock import Mock, patch
 
 import pytest
@@ -325,6 +326,185 @@ class TestRunWithSessionOverrides:
         assert existing.execution_config.budget == Budget(max_cost=1.0)
 
 
+def _session_with(ctx, execution_config, request_id="req_merge"):
+    existing = Mock(spec=Session)
+    existing.id = "sess_abc"
+    existing.context = ctx
+    existing.execution_config = execution_config
+    existing.save = Mock()
+    existing.add_message = Mock(return_value=_user_message(request_id=request_id))
+    ctx.Session = Mock()
+    ctx.Session.get = Mock(return_value=existing)
+    ctx.client.get.return_value = _success_result(session_id="sess_abc", request_id=request_id)
+    return existing
+
+
+def _saved_agent(ctx):
+    agent = _bound_agent(ctx)(id="agent_99", name="A")
+    agent._update_saved_state()
+    return agent
+
+
+class TestRunWithSessionMergesExecutionParams:
+    """A per-run ``execution_params`` override merges key by key into the session's.
+
+    It used to replace the stored dict wholesale, so a session set up for JSON
+    output lost its output format and expected output on the first run that
+    passed any execution param, for that run and every later message.
+    """
+
+    def test_partial_override_keeps_the_other_stored_params(self):
+        ctx = _make_mock_context()
+        stored = {"outputFormat": "json", "expectedOutput": '{"a":"str"}', "maxTokens": 64}
+        existing = _session_with(ctx, ExecutionConfig(execution_params=dict(stored)))
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {
+            "outputFormat": "json",
+            "expectedOutput": '{"a":"str"}',
+            "maxTokens": 500,
+        }
+
+    def test_backend_loaded_session_keeps_the_other_stored_params(self):
+        """Same, for a config decoded from a backend payload (``Session.get``)."""
+        ctx = _make_mock_context()
+        config = ExecutionConfig.from_dict(
+            {"executionParams": {"outputFormat": "json", "expectedOutput": '{"a":"str"}', "maxTokens": 64}}
+        )
+        existing = _session_with(ctx, config)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {
+            "outputFormat": "json",
+            "expectedOutput": '{"a":"str"}',
+            "maxTokens": 500,
+        }
+
+    @pytest.mark.parametrize(
+        "stored, override",
+        [
+            ({"max_tokens": 64, "output_format": "json"}, {"maxTokens": 500}),
+            ({"maxTokens": 64, "outputFormat": "json"}, {"max_tokens": 500}),
+        ],
+        ids=["snake-stored-camel-run", "camel-stored-snake-run"],
+    )
+    def test_mixed_spellings_collapse_to_one_key_and_the_run_wins(self, stored, override):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params=stored))
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params=override)
+
+        existing.save.assert_called_once()
+        params = existing.execution_config.execution_params
+        assert sum(key in params for key in ("max_tokens", "maxTokens")) == 1
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"outputFormat": "json", "maxTokens": 500}
+
+    @pytest.mark.parametrize(
+        "stored_key, run_key",
+        [("max_iterations", "maxIterations"), ("maxIterations", "max_iterations")],
+        ids=["snake-stored-camel-run", "camel-stored-snake-run"],
+    )
+    def test_deprecated_max_iterations_spellings_collapse_to_one_key(self, stored_key, run_key):
+        """``max_iterations`` is not in the key map but is accepted in both spellings.
+
+        Both spellings must collapse into one key, or ``to_api_dict`` folds only
+        one of them into the budget and sends the other as a stray wire key.
+        """
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json", stored_key: 5}))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with pytest.warns(UserWarning, match="session 'sess_abc'"):
+                _saved_agent(ctx).run("hello", session="sess_abc", execution_params={run_key: 10})
+            payload = existing.execution_config.to_api_dict()
+
+        existing.save.assert_called_once()
+        assert payload == {"executionParams": {"outputFormat": "json", "budget": {"maxIterations": 10}}}
+
+    def test_override_equal_to_stored_value_in_other_spelling_does_not_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"maxTokens": 64, "outputFormat": "json"}))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 64})
+        existing.save.assert_not_called()
+
+    def test_empty_override_does_not_wipe_or_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json"}))
+
+        _saved_agent(ctx).run("hello", session="sess_abc", execution_params={})
+
+        existing.save.assert_not_called()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"outputFormat": "json"}
+
+    def test_run_without_execution_params_does_not_resave(self):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json"}))
+
+        _saved_agent(ctx).run("hello", session="sess_abc", execution_params=None)
+
+        existing.save.assert_not_called()
+
+    @pytest.mark.parametrize("stored_config", [None, ExecutionConfig(), ExecutionConfig(execution_params={})])
+    def test_without_stored_params_the_override_is_used_as_is(self, stored_config):
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, stored_config)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict()["executionParams"] == {"maxTokens": 500}
+
+    def test_other_session_fields_are_preserved(self):
+        from aixplain import Budget
+
+        ctx = _make_mock_context()
+        existing = _session_with(
+            ctx,
+            ExecutionConfig(
+                execution_params={"outputFormat": "json"},
+                criteria="be brief",
+                identifier="user-1",
+                budget=Budget(max_cost=5.0),
+            ),
+        )
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            _saved_agent(ctx).run("hello", session="sess_abc", execution_params={"max_tokens": 500})
+
+        existing.save.assert_called_once()
+        assert existing.execution_config.to_api_dict() == {
+            "executionParams": {"outputFormat": "json", "maxTokens": 500, "budget": {"maxCost": 5.0}},
+            "criteria": "be brief",
+            "identifier": "user-1",
+        }
+
+    def test_explicit_none_value_overrides_like_a_direct_run(self):
+        """A key the run sets to ``None`` is sent as ``None`` on both paths."""
+        ctx = _make_mock_context()
+        existing = _session_with(ctx, ExecutionConfig(execution_params={"outputFormat": "json", "maxTokens": 64}))
+        agent = _saved_agent(ctx)
+
+        with pytest.warns(UserWarning, match="session 'sess_abc'"):
+            agent.run("hello", session="sess_abc", execution_params={"max_tokens": None})
+
+        session_params = existing.execution_config.to_api_dict()["executionParams"]
+        direct_params = agent.build_run_payload(query="hello", execution_params={"max_tokens": None})["executionParams"]
+        assert session_params == {"outputFormat": "json", "maxTokens": None}
+        assert direct_params["maxTokens"] is None
+
+
 # ---------------------------------------------------------------------------
 # 4. Attachments / files / audio-as-prompt
 # ---------------------------------------------------------------------------
@@ -450,20 +630,78 @@ class TestRunWithSessionRejectsLegacyKwargs:
 
 
 # ---------------------------------------------------------------------------
-# 7. run_async with session= is not implemented
+# 7. run_async with session= posts the message and does not wait for the run
 # ---------------------------------------------------------------------------
 
 
-class TestRunAsyncWithSessionNotImplemented:
-    def test_run_async_with_session_not_implemented(self):
+class TestRunAsyncWithSession:
+    @staticmethod
+    def _agent_and_session(request_id="req_async"):
         ctx = _make_mock_context()
-        ctx.Session = Mock()
-        BoundAgent = _bound_agent(ctx)
-        agent = BoundAgent(id="agent_99", name="A")
+        agent = _bound_agent(ctx)(id="agent_99", name="A")
         agent._update_saved_state()
+        session = Session(agent_id="agent_99", name="thread")
+        session.id = "sess_async"
+        session.add_message = Mock(return_value=_user_message(request_id=request_id))
+        return ctx, agent, session
 
-        with pytest.raises(NotImplementedError, match="session"):
-            agent.run_async("hi", session="sess_x")
+    def test_it_returns_a_pollable_result_without_polling(self):
+        ctx, agent, session = self._agent_and_session()
+
+        result = agent.run_async("hi", session=session)
+
+        session.add_message.assert_called_once()
+        assert session.add_message.call_args.kwargs["content"] == "hi"
+        ctx.client.get.assert_not_called()
+        assert isinstance(result, AgentRunResult)
+        assert (result.status, result.completed) == ("IN_PROGRESS", False)
+        assert result.url == "https://platform-api.aixplain.com/sdk/agents/req_async/result"
+        assert (result.session_id, result.request_id) == ("sess_async", "req_async")
+
+        ctx.client.get.return_value = _success_result(session_id="sess_async", request_id="req_async")
+        assert agent.sync_poll(result.url).data.output == "hi back!"
+
+    def test_a_session_id_is_resolved(self):
+        ctx, agent, session = self._agent_and_session()
+        ctx.Session = Mock()
+        ctx.Session.get.return_value = session
+
+        assert agent.run_async("hi", session="sess_async").session_id == "sess_async"
+        ctx.Session.get.assert_called_once_with("sess_async")
+
+    def test_it_never_uses_the_direct_run_endpoint(self):
+        ctx, agent, session = self._agent_and_session()
+        agent.run_async("hi", session=session)
+        assert "/run" not in str(ctx.client.mock_calls)
+
+    def test_the_rules_of_a_session_run_apply(self):
+        _, agent, session = self._agent_and_session()
+        with pytest.raises(ValueError, match="history"):
+            agent.run_async("hi", session=session, history=["x"])
+        with pytest.raises(ValueError, match="string queries"):
+            agent.run_async({"a": 1}, session=session)
+        session.add_message.assert_not_called()
+
+    def test_an_onboarded_agent_with_unsaved_edits_is_refused(self):
+        _, agent, session = self._agent_and_session()
+        agent.status = "onboarded"
+        agent._update_saved_state()
+        agent.instructions = "changed"
+        with pytest.raises(ValueError, match="onboarded"):
+            agent.run_async("hi", session=session)
+        session.add_message.assert_not_called()
+
+    def test_a_run_that_did_not_start_raises(self):
+        _, agent, session = self._agent_and_session(request_id=None)
+        with pytest.raises(ValueError, match="requestId"):
+            agent.run_async("hi", session=session)
+
+    def test_an_early_result_from_before_run_is_returned(self):
+        _, agent, session = self._agent_and_session()
+        early = AgentRunResult(status="SUCCESS", completed=True)
+        with patch.object(type(agent), "before_run", return_value=early):
+            assert agent.run_async("hi", session=session) is early
+        session.add_message.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -508,3 +746,119 @@ class TestDefaultPathUnchanged:
         assert result.status == "SUCCESS"
         assert result.data.output == "direct reply"
         assert result.used_credits == 0.5
+
+
+class TestSessionRunPollTimeout:
+    def test_poll_waits_for_the_session_budget(self):
+        ctx = _make_mock_context()
+
+        class BoundSession(Session):
+            context = ctx
+
+        BoundSession.add_message = lambda self, role, content, **kw: _user_message(request_id="req_t")
+        ctx.Session = BoundSession
+
+        BoundAgent = _bound_agent(ctx)
+        agent = BoundAgent(id="agent_99", name="A")
+        agent._update_saved_state()
+
+        session = BoundSession(agent=agent, name="thread")
+        session.id = "sess_t"
+        session.execution_config = ExecutionConfig(budget={"max_duration_seconds": 1500})
+
+        with patch.object(Agent, "sync_poll", return_value=AgentRunResult.from_dict(_success_result())) as poll:
+            agent.run("hi", session=session)
+
+        assert poll.call_args.kwargs["timeout"] == 1500 + Agent._POLL_TIMEOUT_ALLOWANCE_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# BUG-1457: the session path goes through the same before_run guard
+# ---------------------------------------------------------------------------
+
+
+class TestRunWithSessionBeforeRunGuard:
+    """``run(session=…)`` must auto-save a modified draft and refuse a modified onboarded agent."""
+
+    def _setup(self, status):
+        from aixplain.v2.enums import AssetStatus
+
+        ctx = _make_mock_context()
+        BoundAgent = _bound_agent(ctx)
+        agent = BoundAgent(id="agent_99", name="A", instructions="old")
+        agent.status = AssetStatus(status)
+        agent._update_saved_state()
+
+        session = Session(agent_id="agent_99", name="thread")
+        session.context = ctx
+        session.id = "sess_guard"
+        events = []
+
+        def fake_add_message(role, content, **kw):
+            events.append(("add_message", content, kw))
+            return _user_message(request_id="req_guard")
+
+        session.add_message = Mock(side_effect=fake_add_message)
+        ctx.client.get.return_value = _success_result(session_id="sess_guard", request_id="req_guard")
+        return ctx, BoundAgent, agent, session, events
+
+    def test_modified_draft_is_saved_once_before_message(self):
+        ctx, BoundAgent, agent, session, events = self._setup("draft")
+        agent.instructions = "new"
+
+        def fake_save(self, *args, **kwargs):
+            events.append(("save", kwargs))
+            self._update_saved_state()
+            return self
+
+        with patch.object(BoundAgent, "save", fake_save):
+            agent.run("hi", session=session, attachments=["https://example.com/a.png"])
+
+        assert [e[0] for e in events] == ["save", "add_message"]
+        assert events[0][1] == {"as_draft": True}
+        # before_run does not consume the kwargs the session path still needs.
+        assert events[1][1] == "hi"
+        assert events[1][2]["attachments"] == ["https://example.com/a.png"]
+
+    def test_unmodified_draft_is_not_saved(self):
+        ctx, BoundAgent, agent, session, events = self._setup("draft")
+        with patch.object(BoundAgent, "save") as save:
+            agent.run("hi", session=session)
+        save.assert_not_called()
+        session.add_message.assert_called_once()
+
+    def test_modified_onboarded_raises_and_posts_nothing(self):
+        ctx, BoundAgent, agent, session, events = self._setup("onboarded")
+        agent.instructions = "new"
+
+        with pytest.raises(ValueError, match="onboarded and cannot be modified") as session_exc:
+            agent.run("hi", session=session)
+        session.add_message.assert_not_called()
+        ctx.client.get.assert_not_called()
+
+        # Same error as the direct (session-less) path.
+        with pytest.raises(ValueError) as direct_exc:
+            agent.run("hi")
+        assert str(session_exc.value) == str(direct_exc.value)
+
+    def test_unmodified_onboarded_runs(self):
+        ctx, BoundAgent, agent, session, events = self._setup("onboarded")
+        result = agent.run("hi", session=session)
+        session.add_message.assert_called_once()
+        assert result.status == "SUCCESS"
+
+    def test_unsaved_sub_agent_still_rejected(self):
+        ctx, BoundAgent, agent, session, events = self._setup("onboarded")
+        team = BoundAgent(id="team_1", name="T", agents=[BoundAgent(name="child", instructions="x")])
+        team._update_saved_state()
+        with pytest.raises(ValueError, match="must be saved before running"):
+            team.run("hi", session=session)
+        session.add_message.assert_not_called()
+
+    def test_malformed_call_does_not_save_draft(self):
+        ctx, BoundAgent, agent, session, events = self._setup("draft")
+        agent.instructions = "new"
+        with patch.object(BoundAgent, "save") as save:
+            with pytest.raises(ValueError, match="requires a query or attachments"):
+                agent.run(session=session)
+        save.assert_not_called()

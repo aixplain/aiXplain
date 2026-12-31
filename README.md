@@ -86,6 +86,9 @@ agent.save()
 
 result = agent.run("Summarize this week's AI news in three bullets.")
 print(result.status, result.used_credits, len(result.data.steps))
+
+# One run with a higher time limit: the other limits still come from agent.budget.
+result = agent.run("Write a long report.", execution_params={"budget": {"max_duration_seconds": 600}})
 ```
 
 - **Budgets** cap cost, time and steps per run.
@@ -111,7 +114,7 @@ It bundles the aixplain-builder skill and marketplace search. See the [plugin gu
 - [Example agents](https://github.com/aixplain/cookbook)
 - [Marketplace](https://app.aixplain.com/marketplace)
 - [Pricing](https://aixplain.com/pricing/) and [security](https://aixplain.com/security/)
-- [Run metadata](docs/run-metadata.md): each agent run sends a `metaData` object, including approximate location from one `ipinfo.io` lookup
+- [Run metadata](docs/run-metadata.md): each agent run sends a `metaData` object, including approximate location from one `ipinfo.io` lookup (set `AIXPLAIN_NO_TELEMETRY=1` to skip it)
 - [Migration guide](MIGRATION.md): upgrading older code to 0.3.0, where this API is the only one
 
 ## Community and support

@@ -3,31 +3,60 @@
 import json
 import logging
 import re
+import time
 import warnings
-from copy import deepcopy
-from datetime import datetime
+from collections.abc import Iterable, Mapping
+from copy import copy, deepcopy
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Tuple, Union, Text
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Dict, Set, Tuple, Union, Text
 from typing_extensions import Unpack, NotRequired, TypedDict, Literal
 from dataclasses_json import dataclass_json, config
 
 from pydantic import BaseModel
 
 from ._expected_output import expected_output_to_wire
-from .enums import AssetStatus, AssetStatusValue, ResponseStatus
-from .model import Model
+from .enums import AssetStatus, AssetStatusValue, BuiltinToolkit, ResponseStatus
+from .model import Model, _model_sort_field, _validate_tool_timeout
 from .file import File
 from .skill import Skill
 from .graph import Graph, GraphDict, InspectorNode, StaticGraphStrategy, StaticGraphStrategyDict
-from .exceptions import AgentRunFailedError, ValidationError, _structured_error, _structured_message
+from .exceptions import (
+    AgentRunFailedError,
+    ResourceError,
+    TimeoutError,
+    ValidationError,
+    _structured_error,
+    _structured_message,
+)
 from .exceptions import create_operation_failed_error
 from .mixins import ToolableMixin
-from .plain_data import coerce_struct_list, struct_fields
+from .plain_data import WireDict, WireValue, coerce_enum, coerce_struct, coerce_struct_list, struct_fields, wire_value
+from .speed_settings import (
+    RUN_WIRE_KEYS as _RUN_SPEED_KEYS,
+    WIRE_KEYS as _SPEED_KEYS,
+    EffortPolicy,
+    EffortPolicyDict,
+    SkillJudge,
+    SkillJudgeDict,
+    ToolOverride,
+    ToolOverrideDict,
+    ToolResultTrim,
+    ToolResultTrimDict,
+    coerce_setting,
+    run_params_to_wire,
+    setting_from_wire,
+    setting_to_wire,
+)
 from ..utils.user_info_utils import build_run_metadata
 
 from .resource import (
+    _caller_stacklevel,
+    _caller_timeout_seconds,
+    _deprecates_per_call_api_key,
     BaseResource,
     SearchResourceMixin,
     GetResourceMixin,
@@ -40,10 +69,14 @@ from .resource import (
     RunnableResourceMixin,
     Page,
     with_hooks,
+    _filter_value,
+    _filter_values,
+    _sort_direction,
 )
 
 if TYPE_CHECKING:
-    from .session import ExecutionConfig, Session
+    from .core import Aixplain
+    from .session import ExecutionConfig, Session, SessionMessage
 
 
 logger = logging.getLogger(__name__)
@@ -54,7 +87,7 @@ OutputFormatValue = Literal["markdown", "text", "json"]
 
 #: The string form of :class:`ContextOverflowStrategy`, accepted anywhere the
 #: enum is -- ``agent.context_overflow_strategy = "summarize"``.
-ContextOverflowStrategyValue = Literal["truncate", "summarize"]
+ContextOverflowStrategyValue = Literal["truncate", "summarize", "none"]
 
 #: The string form of :class:`~aixplain.v2.agent_progress.ProgressFormat`. Defined
 #: here rather than imported: ``agent_progress`` imports from this module, so the
@@ -69,8 +102,9 @@ class ConversationMessage(TypedDict):
     Attributes:
         role: The role of the message sender, either 'user' or 'assistant'
         content: The text content of the message
-        attachments: Optional attachments — hosted-URL/local-path strings or dicts
-            with ``url`` or ``path`` (plus optional type/name/mimeType).
+        attachments: Optional attachments — hosted-URL strings, ``pathlib.Path``
+            local files, or dicts with ``url`` or ``path`` (plus optional
+            type/name/mimeType). Plain-string local paths are deprecated.
         files: Deprecated. Local file paths to upload — pass through ``attachments``.
     """
 
@@ -158,6 +192,7 @@ class ContextOverflowStrategy(str, Enum):
         SUMMARIZE: Summarize older context into a shorter form the model can still
             use. Retains more of the conversation's meaning than truncation, but
             adds latency and model cost.
+        NONE: Opt out of context condensation.
 
     Notes:
         Available in SDK 0.2.46+ (use the current 0.2.47). Set it as the agent's
@@ -169,6 +204,7 @@ class ContextOverflowStrategy(str, Enum):
 
     TRUNCATE = "truncate"
     SUMMARIZE = "summarize"
+    NONE = "none"
 
 
 class BudgetDict(TypedDict, total=False):
@@ -271,6 +307,11 @@ def _role_field(*, save_key: str, default: Any = None) -> Any:
     )
 
 
+def _speed_field(name: str) -> Any:
+    """Dataclass field for one speed setting; ``to_dict`` / ``from_dict`` handle it by hand."""
+    return field(default=None, metadata=config(field_name=_SPEED_KEYS[name], exclude=lambda v: True))
+
+
 @dataclass(frozen=True)
 class _RoleSpec:
     """One row of role configuration shared by save / run / fetch.
@@ -298,6 +339,13 @@ _ROLES: List[_RoleSpec] = [
 # ``Agent.__setattr__``.
 _ROLE_ATTRS = frozenset(spec.attr for spec in _ROLES)
 
+# Enum fields a caller sets on an agent, and the ``executionParams`` key each overrides per run.
+_ENUM_FIELDS: Dict[str, type] = {"output_format": OutputFormat, "context_overflow_strategy": ContextOverflowStrategy}
+_ENUM_EXEC_PARAMS: Dict[str, str] = {
+    "outputFormat": "output_format",
+    "contextOverflowStrategy": "context_overflow_strategy",
+}
+
 
 class AgentRunParams(BaseRunParams):
     """Parameters for running an agent.
@@ -313,20 +361,39 @@ class AgentRunParams(BaseRunParams):
         tasks: List of tasks for the agent
         prompt: Custom prompt override
         history: Conversation history
-        execution_params: Execution parameters (maxTokens, etc.). Passing
-            ``max_iterations`` here is deprecated; set ``agent.budget.max_iterations``
-            instead. A deprecated value is folded into ``budget.max_iterations``
-            (the agent's budget wins on conflict) and the standalone key is not
-            emitted.
+        execution_params: Execution parameters (maxTokens, etc.), including the
+            agent's speed settings for this run (``effort_policy``,
+            ``tool_result_trim``, ...; see :class:`Agent`). A ``budget`` here (a
+            ``Budget`` or a dict) caps this run: each field it sets wins over the
+            same field of ``agent.budget``, and the other fields come from
+            ``agent.budget``. On a run with a ``session``, it is saved to the
+            session, as every run override is, and applies to later messages too.
+            An unknown budget field is not sent, with a warning. Passing
+            ``max_iterations`` here is deprecated; set
+            ``agent.budget.max_iterations`` instead. A deprecated value is folded
+            into ``budget.max_iterations`` (the budget wins on conflict) and the
+            standalone key is not emitted.
         criteria: Criteria for evaluation
         evolve: Evolution parameters
+        identifier: End-user identity for this run. The agents runtime treats
+            it as the trusted caller: it scopes per-user memory, is stamped as
+            ``x-user-id`` on outbound tool and LLM calls (the SDK also sends it
+            as the ``x-user-id`` header), is passed to tools that accept it,
+            and is inherited by nested runs. It is not echoed on the run/poll
+            response or on session messages (only the async webhook delivery
+            carries it back, as ``userIdentifier``). Do not use it as a run
+            tag; correlate runs with the returned ``requestId``
+            (``AgentRunResult.request_id``). A client-supplied ``request_id``
+            is ignored.
         inspectors: Inspector configurations
         run_response_generation: Whether to run response generation. Defaults to False.
         attachments: Multimodal attachments for the turn.
-            Each entry is a hosted-URL/local-path string, a dict with ``url`` or
-            ``path`` (plus optional ``type``/``name``/``mimeType``), or a saved
-            :class:`~aixplain.v2.file.File`. Local paths are uploaded to aiXplain
-            storage automatically; a saved ``File`` is attached via a signed url.
+            Each entry is a hosted-URL string, a ``pathlib.Path``, a dict with
+            ``url`` or ``path`` (plus optional ``type``/``name``/``mimeType``), or
+            a saved :class:`~aixplain.v2.file.File`. Local files are uploaded to
+            aiXplain storage automatically; a saved ``File`` is attached via a
+            signed url. A plain-string local path is deprecated (it warns, and
+            dotfiles / system paths are refused) — use ``Path(...)`` instead.
         files: Deprecated. Local file paths to upload — pass through ``attachments`` instead.
         progress_format: Display format - "status" (single line) or "logs" (timeline).
                         If None (default), progress tracking is disabled.
@@ -371,8 +438,11 @@ class Budget:
     The same object serves two roles: ``agent.save()`` persists it as the agent's
     default budget, and ``agent.run(...)`` sends its current state as the run-time
     budget (the backend merges the run-time budget field-by-field over the
-    persisted default). The Python API is snake_case; serialization produces the
-    agreed camelCase wire keys (``maxCost`` / ``maxDurationSeconds`` /
+    persisted default). A cap in ``execution_params={"budget": {...}}`` wins
+    over the same field of ``agent.budget`` for that run (with a ``session``, it is
+    saved to the session and applies to later messages too); the other fields still
+    come from ``agent.budget``. The Python API is snake_case; serialization produces
+    the agreed camelCase wire keys (``maxCost`` / ``maxDurationSeconds`` /
     ``maxIterations``). All fields are optional and ``None`` fields are dropped
     from ``to_dict()``.
     """
@@ -396,6 +466,22 @@ class Budget:
 _BUDGET_FIELDS = struct_fields(Budget)
 
 
+def _presigned_expiry(url: str) -> Optional[str]:
+    """Expiry of a SigV4 (``X-Amz-Date`` + ``X-Amz-Expires``) or legacy ``Expires`` presigned URL."""
+    try:
+        params = parse_qs(urlparse(url).query)
+        if "X-Amz-Date" in params and "X-Amz-Expires" in params:
+            start = datetime.strptime(params["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            expires = start + timedelta(seconds=int(params["X-Amz-Expires"][0]))
+        elif "Expires" in params:
+            expires = datetime.fromtimestamp(int(params["Expires"][0]), tz=timezone.utc)
+        else:
+            return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    return expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass_json
 @dataclass
 class Artifact:
@@ -410,6 +496,12 @@ class Artifact:
       skipped by the engine; there is no uploader yet).
 
     Exactly one of ``url`` / ``content`` is populated.
+
+    When the engine re-hosts a deliverable on aiXplain storage, ``url`` is an
+    aiXplain signed URL, ``file_id`` is the stored file's id and ``source_url``
+    is the link the tool originally returned. Call :meth:`refresh_url` to get a
+    fresh signed URL once ``url_expires_at`` has passed. ``step_id`` is the
+    ``step_id`` of the step (tool call) in ``result.data.steps`` that produced it.
 
     .. warning::
        ``url_expires_at`` is when the **presigned URL** dies, not the artifact.
@@ -434,13 +526,55 @@ class Artifact:
     category: str = "other"
     source: str = ""
     tool_name: Optional[str] = field(default=None, metadata=config(field_name="toolName"))
+    step_id: Optional[str] = field(default=None, metadata=config(field_name="stepId"))
     url: Optional[str] = None
     url_expires_at: Optional[str] = field(default=None, metadata=config(field_name="urlExpiresAt"))
+    file_id: Optional[str] = field(default=None, metadata=config(field_name="fileId"))
+    source_url: Optional[str] = field(default=None, metadata=config(field_name="sourceUrl"))
     content: Optional[str] = None
     sha256: Optional[str] = None
     byte_size: Optional[int] = field(default=None, metadata=config(field_name="byteSize"))
     mentioned_in_answer: bool = field(default=False, metadata=config(field_name="mentionedInAnswer"))
     created_at: str = field(default="", metadata=config(field_name="createdAt"))
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Keep the live client out of serialized artifact state."""
+        state = self.__dict__.copy()
+        state.pop("_context", None)
+        return state
+
+    def refresh_url(self, expires_in: Optional[int] = None, client: Optional["Aixplain"] = None) -> str:
+        """Request a new signed URL for a re-hosted artifact.
+
+        Args:
+            expires_in: URL lifetime in seconds (backend default 1 hour, max 7 days).
+            client: Aixplain client to use instead of the one bound by the run.
+
+        Returns:
+            The refreshed signed URL, also stored on this artifact.
+
+        Raises:
+            ValidationError: If the artifact has no file id or no client is available.
+            ResourceError: If the backend returns no signed URL.
+        """
+        if not self.file_id:
+            raise ValidationError(f"Artifact '{self.name}' has no file_id: it was not re-hosted on aiXplain")
+        context = client if client is not None else getattr(self, "_context", None)
+        if context is None:
+            raise ValidationError("No client to refresh with: pass refresh_url(client=aix)")
+        # The backend accepts a file's own id in both URL positions, including
+        # nested re-hosted files; file_id need not equal the root asset id.
+        # Refresh still requires file access for the requesting client's team.
+        response = File._request_signed_url(context, self.file_id, self.file_id, expires_in)
+        url = response.get("url") if isinstance(response, dict) else None
+        if not url:
+            raise ResourceError(f"Backend returned no signed url for file {self.file_id}: {response!r}")
+        self.url = url
+        self.url_expires_at = _presigned_expiry(url) or (
+            datetime.now(timezone.utc)
+            + timedelta(seconds=min(expires_in, 7 * 24 * 3600) if expires_in is not None and expires_in > 0 else 3600)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return url
 
     @classmethod
     def _coerce_list(cls, value: Any) -> List["Artifact"]:
@@ -462,6 +596,23 @@ class Artifact:
                 except Exception:  # pragma: no cover - defensive; engine shape drift
                     logger.debug("Skipping undecodable artifact entry: %r", item)
         return artifacts
+
+
+_FLAT_STEP_NAME_KEYS = ("tool", "toolName", "name", "action")
+
+
+def _step_unit_names(steps: Any) -> Set[str]:
+    """Collect the name of the unit each run step executed (``step["unit"]["name"]``)."""
+    names: Set[str] = set()
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        unit = step.get("unit")
+        if isinstance(unit, dict) and isinstance(unit.get("name"), str):
+            names.add(unit["name"])
+            continue
+        names.update(step[key] for key in _FLAT_STEP_NAME_KEYS if isinstance(step.get(key), str))
+    return names
 
 
 @dataclass_json
@@ -575,7 +726,7 @@ class AgentResponseData:
     )
 
     def __post_init__(self) -> None:
-        """Normalize ``artifacts`` and assemble ``governance`` from flat wire fields."""
+        """Normalize ``artifacts`` / ``warnings`` and assemble ``governance`` from flat wire fields."""
         # Also runs for direct construction, which never touches the field
         # decoder: ``AgentResponseData(artifacts=[{...}])`` must type its raw
         # dicts the way v1 does, and an explicit ``artifacts=None`` must land on
@@ -596,7 +747,16 @@ class AgentResponseData:
 @dataclass_json
 @dataclass
 class AgentRunResult(Result):
-    """Result from running an agent."""
+    """Result from running an agent.
+
+    Use ``result.data.steps`` to read steps while the run is in progress and after
+    it completes. If those steps are empty or unavailable, the progress tracker
+    falls back to ``result.progress["steps"]`` when supplied by the platform.
+    ``result.progress`` can be ``None`` after completion.
+
+    Steps may include nested subagent steps. Each step's ``unit``
+    dictionary can carry optional, nullable ``function`` and ``function_type`` strings.
+    """
 
     data: Optional[Union[AgentResponseData, Text]] = None  # Override type from base class
     session_id: Optional[Text] = field(default=None, metadata=config(field_name="sessionId"))
@@ -612,6 +772,7 @@ class AgentRunResult(Result):
     warnings: Optional[List[AgentWarning]] = field(
         default_factory=list, metadata=config(decoder=AgentWarning._coerce_list)
     )
+    progress: Optional[Dict[str, Any]] = field(default=None, metadata=config(exclude=lambda value: value is None))
 
     def __post_init__(self) -> None:
         """Promote diagnostic codes, the structured error and warnings the backend nests under ``data``.
@@ -673,12 +834,18 @@ class AgentRunResult(Result):
         """
         data = self.data
         if isinstance(data, AgentResponseData):
-            return data.artifacts or []
-        if isinstance(data, dict):
+            artifacts = data.artifacts or []
+        elif isinstance(data, dict):
             # ``data`` is a bare dict when the result was built by hand rather
             # than decoded through ``from_dict``.
-            return Artifact._coerce_list(data.get("artifacts"))
-        return []
+            artifacts = Artifact._coerce_list(data.get("artifacts"))
+        else:
+            return []
+        # Bound here so ``artifact.refresh_url()`` reaches the client that ran the agent.
+        for artifact in artifacts:
+            if getattr(artifact, "_context", None) is None:
+                artifact._context = self._context
+        return artifacts
 
     @property
     def execution_id(self) -> Optional[str]:
@@ -770,6 +937,254 @@ class Task:
             ]
 
 
+#: The unit of each option a ``bash`` entry in ``builtin_tools`` may set, for the error messages.
+#: The agent engine reads exactly these two (``_BASH_ENTRY_OPTIONS`` in its payload adapter).
+_BASH_OPTION_UNITS = {"timeout": "seconds", "max_output_bytes": "bytes"}
+#: Wire spellings accepted in a bash dict besides the field names.
+_BASH_WIRE_ALIASES = {"maxOutputBytes": "max_output_bytes"}
+
+
+@dataclass_json
+@dataclass(kw_only=True)
+class BashToolkit:
+    """The ``bash`` built-in toolkit with its shell options, for ``Agent.builtin_tools``.
+
+    Use it in place of the plain ``"bash"`` name when the agent's shell commands need
+    a longer time limit or more output than the worker's defaults::
+
+        agent = aix.Agent(
+            name="Build agent",
+            instructions="Build the project and run its tests.",
+            builtin_tools=["file", BashToolkit(timeout=900, max_output_bytes=200_000)],
+        )
+
+    Args:
+        timeout: How long one shell command may run, in seconds. ``None`` keeps the
+            worker default (60 seconds).
+        max_output_bytes: How much output one command may return, in bytes. ``None``
+            keeps the worker default.
+
+    The SDK checks only that each value is a whole number greater than 0. The worker
+    applies its own upper limits (operator settings that can change). A value above
+    a limit is lowered to it, and the run result says so in ``result.warnings``.
+
+    The wire form is ``{"toolkit": "bash", "timeout": 900, "maxOutputBytes": 200000}``.
+    With no option set, the entry is sent as the plain name ``"bash"``.
+    """
+
+    # ``toolkit`` comes first so the wire object reads ``{"toolkit": "bash", ...}``.
+    toolkit: Literal["bash"] = field(default="bash", repr=False)
+    timeout: Optional[int] = field(default=None, metadata=config(exclude=lambda v: v is None))
+    max_output_bytes: Optional[int] = field(
+        default=None,
+        metadata=config(field_name="maxOutputBytes", exclude=lambda v: v is None),
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Validate on construction and on every later assignment."""
+        if name == "toolkit" and value != "bash":
+            raise ValidationError(
+                f"BashToolkit.toolkit is always 'bash', got {value!r}. "
+                "Use the plain toolkit name for any other toolkit."
+            )
+        if name in _BASH_OPTION_UNITS and value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(
+                    f"BashToolkit {name} must be a whole number of {_BASH_OPTION_UNITS[name]} greater than 0, "
+                    f"got {value!r}."
+                )
+        super().__setattr__(name, value)
+
+    def to_wire(self) -> Union[str, Dict[str, Any]]:
+        """Return the ``builtinTools`` entry: the plain name ``"bash"``, or an object with the options set."""
+        wire = self.to_dict()
+        return wire if len(wire) > 1 else "bash"
+
+    @classmethod
+    def _coerce(cls, value: Any) -> "BashToolkit":
+        """Build a ``BashToolkit`` from a ``BashToolkitDict``; ``maxOutputBytes`` is accepted too.
+
+        Not ``from_dict``: ``@dataclass_json`` owns that name, as the decoder of the wire form.
+
+        Raises:
+            ValidationError: If the dict does not name ``bash``, sets an unknown option,
+                sets an option twice, or sets an invalid value.
+        """
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping) or _builtin_entry_name(value) != "bash":
+            raise ValidationError(f"BashToolkit needs a dict with 'toolkit': 'bash', got {value!r}.")
+        # The name was matched as the engine reads it (``" Bash "`` is bash), so it is not passed on.
+        options = {key: item for key, item in value.items() if key != "toolkit"}
+        for alias, name in _BASH_WIRE_ALIASES.items():
+            if alias in options and name in options:
+                raise ValidationError(f"The bash entry sets {name!r} twice. Keep one of {name!r} and {alias!r}.")
+        # Checked here rather than left to ``coerce_struct``, whose message would also list ``toolkit``.
+        accepted = [name for name in struct_fields(cls) if name != "toolkit"]
+        unknown = sorted(str(key) for key in options if key not in accepted and key not in _BASH_WIRE_ALIASES)
+        if unknown:
+            raise ValidationError(
+                f"Unknown bash toolkit option(s): {', '.join(unknown)}. Accepted options: {', '.join(accepted)}."
+            )
+        return coerce_struct(options, cls, label="bash toolkit", aliases=_BASH_WIRE_ALIASES)
+
+
+class _BashToolkitDictRequired(TypedDict):
+    toolkit: Literal["bash"]
+
+
+class BashToolkitDict(_BashToolkitDictRequired, total=False):
+    """The dict form of :class:`BashToolkit`, for example ``{"toolkit": "bash", "timeout": 900}``.
+
+    ``toolkit`` is required here, though :class:`BashToolkit` defaults it: in a
+    ``builtin_tools`` list the dict has to say which toolkit it configures. The wire
+    spelling ``maxOutputBytes`` is accepted at runtime too.
+    """
+
+    timeout: int
+    max_output_bytes: int
+
+
+#: One ``Agent.builtin_tools`` entry: a toolkit name, or the bash toolkit with its options.
+BuiltinToolEntry = Union[str, BuiltinToolkit, BashToolkit, BashToolkitDict]
+
+
+def _builtin_entry_name(entry: Any) -> Optional[str]:
+    """The toolkit an entry names, stripped and lower-cased as the engine reads it; ``None`` if it names none."""
+    if isinstance(entry, BashToolkit):
+        return "bash"
+    raw = entry.get("toolkit") if isinstance(entry, Mapping) else entry
+    if isinstance(raw, Enum):
+        raw = raw.value
+    return raw.strip().lower() if isinstance(raw, str) else None
+
+
+def _coerce_builtin_entry(entry: Any) -> Any:
+    """Coerce one caller-written ``builtin_tools`` entry. Names pass unchecked; only dicts are validated.
+
+    A dict for ``bash`` becomes a :class:`BashToolkit`. A dict for any other toolkit
+    becomes its plain name, and raises if it sets options: the engine takes options for
+    ``bash`` only and would ignore them with a warning.
+    """
+    if isinstance(entry, Enum):
+        return entry.value
+    if not isinstance(entry, Mapping) or isinstance(entry, WireDict):
+        return entry
+    name = _builtin_entry_name(entry)
+    if name is None:
+        raise ValidationError(
+            "A dict in builtin_tools needs a 'toolkit' key whose value is the toolkit name, "
+            f"for example {{'toolkit': 'bash', 'timeout': 900}}. Got {dict(entry)!r}."
+        )
+    if name == "bash":
+        return BashToolkit._coerce(entry)
+    toolkit = entry["toolkit"].value if isinstance(entry["toolkit"], Enum) else entry["toolkit"]
+    options = sorted(str(key) for key in entry if key != "toolkit")
+    if options:
+        raise ValidationError(
+            f"Built-in toolkit {toolkit!r} takes no options, but the entry sets {', '.join(options)}. "
+            f"Only 'bash' takes options ({', '.join(_BASH_OPTION_UNITS)}). "
+            f"Use the plain name {toolkit!r} instead."
+        )
+    return toolkit
+
+
+def _sets_options(entry: Any) -> bool:
+    """Whether an entry carries toolkit options (a ``BashToolkit`` with a value set, or a dict with more than ``toolkit``)."""
+    if isinstance(entry, BashToolkit):
+        return entry.to_wire() != "bash"
+    return isinstance(entry, Mapping) and any(key != "toolkit" for key in entry)
+
+
+def _check_bash_options_apply(entries: List[Any]) -> None:
+    """Raise when a caller-made ``bash`` entry with options follows another ``bash`` entry.
+
+    The engine applies only the first ``bash`` entry's options. So
+    ``["bash", BashToolkit(timeout=900)]``, the result of appending to a fetched
+    list, would run with the 60 second default and only a warning on the run.
+    A fetched entry (:class:`WireDict`) is exempt: a read must not fail.
+    """
+    bash = [entry for entry in entries if _builtin_entry_name(entry) == "bash"]
+    for entry in bash[1:]:
+        if _sets_options(entry) and not isinstance(entry, WireDict):
+            raise ValidationError(
+                f"builtin_tools lists 'bash' {len(bash)} times, and the worker applies only the first "
+                f"bash entry's options. The options of {entry!r} would be ignored. "
+                f"Keep one bash entry: replace {bash[0]!r} with {entry!r}."
+            )
+
+
+def _normalize_builtin_tools(value: Any) -> Optional[List[Any]]:
+    """Coerce caller input for ``builtin_tools`` into a list. Toolkit names are never checked.
+
+    Strings pass through unchanged, enum members become their value, and dicts become
+    :class:`BashToolkit` or a plain name (:func:`_coerce_builtin_entry`).
+
+    Deliberately not a dataclasses-json ``decoder``: paired with this field's ``exclude``
+    that marks it auto-deserialize-only (``resource.py``, ``_is_auto_deserialize_only``),
+    and ``_create``'s merge loop would then overwrite the local list with the response —
+    which omits ``builtinTools`` entirely today, nulling it on every save.
+    """
+    if value is None:
+        return None
+    # A bare ``"file"`` would otherwise iterate into one toolkit per letter, and a bare
+    # dict into its keys.
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        value = [value]
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    return entries
+
+
+def _encode_builtin_tools(value: Optional[List[Any]]) -> Optional[List[Any]]:
+    """Serialize ``builtin_tools`` to the wire list, coercing entries added in place (``append``) too."""
+    if value is None:
+        return None
+    entries = [_coerce_builtin_entry(entry) for entry in value]
+    _check_bash_options_apply(entries)
+    wire: List[Any] = []
+    for entry in entries:
+        if isinstance(entry, BashToolkit):
+            wire.append(entry.to_wire())
+        elif isinstance(entry, WireDict):
+            wire.append(deepcopy(dict(entry)))
+        else:
+            wire.append(entry)
+    return wire
+
+
+def _hydrate_builtin_entry(entry: Any, *, after_bash: bool) -> Any:
+    """Decode one fetched ``builtinTools`` entry without raising.
+
+    An object becomes a :class:`BashToolkit` only when that encodes back to exactly the
+    same object, and only for the first ``bash`` entry: the engine ignores the options
+    of later ones. Anything else is kept verbatim (:class:`WireDict`), so a
+    fetched agent saved without edits sends its list back unchanged.
+    """
+    if not isinstance(entry, Mapping):
+        return entry
+    toolkit = None
+    if not after_bash:
+        try:
+            toolkit = BashToolkit._coerce(entry)
+        except ValidationError:
+            pass
+    if toolkit is not None and toolkit.to_wire() == dict(entry):
+        return toolkit
+    return WireDict(deepcopy(dict(entry)))
+
+
+class AgentSearchParams(BaseSearchParams):
+    """Search parameters for agents.
+
+    Attributes:
+        status: Agent status to filter by: ``"draft"`` or ``"onboarded"``.
+            A one-element list is accepted; other values warn and are not sent.
+    """
+
+    status: NotRequired[Union[AssetStatus, AssetStatusValue, List[Union[AssetStatus, AssetStatusValue]]]]
+
+
 @dataclass_json
 @dataclass(repr=False)
 class Agent(
@@ -779,7 +1194,62 @@ class Agent(
     DeleteResourceMixin[BaseDeleteParams, "Agent"],
     RunnableResourceMixin[AgentRunParams, AgentRunResult],
 ):
-    """Agent resource class."""
+    """Agent resource class.
+
+    An agent can be tuned for speed. These settings are saved with it, so every later
+    ``agent.run(...)`` uses them; ``None`` (the default) means not set::
+
+        agent = aix.Agent(
+            name="Research assistant",
+            description="Answers questions with a search tool.",
+            instructions="Search before you answer a factual question.",
+            tools=[search],
+            llm={"id": "<llm id>", "parameters": {"temperature": 0.3, "repetition_penalty": 1.15}},
+            max_tokens=4096,
+            effort_policy=EffortPolicy(
+                router=EffortRouter(backend="judge", threshold=0.15),
+                direct_effort="none",
+                tool_select_effort="medium",
+                after_tool_effort="low",
+                max_tool_calls_per_turn=2,
+                tool_select_note="Write one specific query.",
+            ),
+            thinking_deadline_seconds=8,
+        )
+        agent.save()
+        agent.run("Who won the last final?")
+
+        # One run only, in snake_case or camelCase:
+        agent.run("Hi", execution_params={"effort_policy": {"after_tool_effort": "none"}})
+
+    Attributes:
+        effort_policy: How much the model reasons at each step, and how many tools a turn
+            may call (:class:`~aixplain.v2.speed_settings.EffortPolicy` or a dict).
+        thinking_deadline_seconds: How long one model call may think before its first
+            word; past it the call is made again without thinking. The provider still
+            bills the dropped call, which is not in the run's usage.
+        after_tool_thinking_deadline_seconds: The same for a call that reads a tool's
+            result at a ``minimal`` or ``low`` effort. Once set, a call that was cut makes
+            the rest of the turn run without thinking.
+        tool_result_max_chars: Most characters of a tool result that the model reads.
+            0 means no limit; otherwise at least 64.
+        tool_result_max_chars_by_tool: The same for named tools: ``{tool: characters}``.
+        tool_overrides: The name, description and inputs the model sees of a tool:
+            ``{tool: {"name": ..., "description": ..., "parameters": [...]}}``.
+        tool_result_trim: What the model reads of a tool's JSON result:
+            ``{tool: {"keep_fields": [...], "max_items": ..., "max_words": ...}}``.
+        skill_judge: Tuning of the judge that loads the agent's ``activation: auto``
+            skills (:class:`~aixplain.v2.speed_settings.SkillJudge` or a dict). It cannot
+            be set for one run.
+
+    A run's value wins over the saved one. ``effort_policy`` is merged field by field
+    and the settings keyed by tool are merged by tool. For one run,
+    ``effort_policy=False``, ``tool_result_trim=False`` or a deadline of ``0`` turns the
+    saved setting off. Tool names used as keys are sent as written. A run, with or
+    without ``session=``, uses the settings saved on the platform and sends only the ones
+    passed in ``execution_params``: save after you change a field, or set one back to
+    ``None``, before you run the agent.
+    """
 
     RESOURCE_PATH = "v2/agents"
     POLL_URL_TEMPLATE = "sdk/agents/{execution_id}/result"
@@ -805,6 +1275,15 @@ class Agent(
 
     # Asset and tool fields
     tools: Optional[List[Dict[str, Any]]] = field(default_factory=list, metadata=config(field_name="tools"))
+
+    # Built-in worker toolkits enabled for this agent (``file`` / ``python`` /
+    # ``bash``). Names are forwarded unchecked: the worker validates and gates, not
+    # the SDK. ``BashToolkit`` (or its dict form) sets bash's shell options.
+    # ``None`` is omitted from the payload, so ``[]`` is how a caller clears them.
+    builtin_tools: Optional[List[BuiltinToolEntry]] = field(
+        default=None,
+        metadata=config(field_name="builtinTools", encoder=_encode_builtin_tools, exclude=lambda v: v is None),
+    )
 
     # Inspector and team mentalist/planner/supervisor/response-generator.
     inspector_id: Optional[str] = field(default=None, metadata=config(field_name="inspectorId"))
@@ -859,7 +1338,7 @@ class Agent(
 
     # Output and execution fields
     output_format: Optional[Union[OutputFormatValue, OutputFormat]] = field(
-        default=OutputFormat.TEXT.value, metadata=config(field_name="outputFormat")
+        default=OutputFormat.TEXT.value, metadata=config(field_name="outputFormat", decoder=wire_value)
     )
     expected_output: Optional[Union[str, dict, BaseModel]] = field(
         default=None, metadata=config(field_name="expectedOutput")
@@ -893,8 +1372,20 @@ class Agent(
     max_tokens: Optional[int] = field(default=2048, metadata=config(field_name="maxTokens"))
     context_overflow_strategy: Optional[Union[ContextOverflowStrategyValue, ContextOverflowStrategy]] = field(
         default=None,
-        metadata=config(field_name="contextOverflowStrategy"),
+        metadata=config(field_name="contextOverflowStrategy", decoder=wire_value),
     )
+    # Speed settings (see speed_settings.py and the class docstring). ``None`` means
+    # not set. Dumped and decoded by hand in ``_agent_to_dict`` / ``_agent_from_dict``:
+    # tool names used as keys must not be converted, and keys a newer backend stored
+    # must survive a save.
+    effort_policy: Optional[Union[EffortPolicy, EffortPolicyDict]] = _speed_field("effort_policy")
+    thinking_deadline_seconds: Optional[float] = _speed_field("thinking_deadline_seconds")
+    after_tool_thinking_deadline_seconds: Optional[float] = _speed_field("after_tool_thinking_deadline_seconds")
+    tool_result_max_chars: Optional[int] = _speed_field("tool_result_max_chars")
+    tool_result_max_chars_by_tool: Optional[Dict[str, int]] = _speed_field("tool_result_max_chars_by_tool")
+    tool_overrides: Optional[Dict[str, Union[ToolOverride, ToolOverrideDict]]] = _speed_field("tool_overrides")
+    tool_result_trim: Optional[Dict[str, Union[ToolResultTrim, ToolResultTrimDict]]] = _speed_field("tool_result_trim")
+    skill_judge: Optional[Union[SkillJudge, SkillJudgeDict]] = _speed_field("skill_judge")
 
     def __post_init__(self) -> None:
         """Initialize agent after dataclass creation."""
@@ -971,6 +1462,10 @@ class Agent(
         # helpers below still read from it.
         self._files_ever_configured = bool(self.files)
         self._original_files = list(self.files or [])
+        # A budget that was ever set must be sent (cleared) on save once removed.
+        self._budget_ever_configured = getattr(self, "_budget_ever_configured", False) or bool(
+            self._normalize_budget(self.budget)
+        )
         # Hydrate raw backend File dicts (e.g. from a get() response) into real
         # File objects, so a fetched agent's files are directly usable
         # (``.name``, ``.download()``, ``.delete()``, ...) — mirrors ``_hydrate_tools``.
@@ -1074,8 +1569,48 @@ class Agent(
             ]
             self.skills = [self._skill_reference_id(skill) or skill for skill in self._original_skills]
 
+    @staticmethod
+    def _agent_reference_id(agent: Optional[Union[str, Dict[str, Any], "Agent"]]) -> Optional[str]:
+        """Return the backend ID represented by one sub-agent reference."""
+        if agent is None:
+            return None
+        if isinstance(agent, str):
+            return agent
+        if isinstance(agent, dict):
+            return agent.get("id")
+        return getattr(agent, "id", None)
+
+    def _sync_agent_references(self) -> None:
+        """Capture direct mutations to ``agent.agents`` before validation or save.
+
+        The public ``agent.agents`` list (ids, dicts or Agent objects; ``None``
+        marks an unsaved Agent) is the source of truth. ``_original_agents``
+        mirrors it and keeps the original Agent objects for retained members, so
+        unsaved-member checks and ``save_subcomponents`` recursion keep working.
+        """
+        current = list(self.agents or [])
+        original = list(getattr(self, "_original_agents", []) or [])
+        # A None slot is a still-unsaved placeholder; only safe to refresh by position if lengths match.
+        same_length = len(current) == len(original)
+        effective_current = [
+            original[index] if agent is None and same_length else agent for index, agent in enumerate(current)
+        ]
+        current_ids = [self._agent_reference_id(agent) for agent in effective_current]
+        original_ids = [self._agent_reference_id(agent) for agent in original]
+        if current_ids != original_ids or any(not isinstance(agent, str) and agent is not None for agent in current):
+            original_by_id = {
+                self._agent_reference_id(agent): agent
+                for agent in original
+                if self._agent_reference_id(agent) is not None
+            }
+            self._original_agents = [
+                original_by_id.get(agent, agent) if isinstance(agent, str) else agent for agent in effective_current
+            ]
+            # Keep the public list in its post-init shape: ids, None for unsaved Agents.
+            self.agents = [self._agent_reference_id(agent) for agent in self._original_agents]
+
     def __setattr__(self, name: str, value: Any) -> None:
-        """Keep ``self.budget`` a (never-None) ``Budget`` instance, and note role assignments.
+        """Keep ``self.budget`` a (never-None) ``Budget`` instance, normalize ``builtin_tools``, and note role assignments.
 
         Assigning ``agent.budget`` a dict / ``Budget`` / ``None`` is coerced into
         a ``Budget`` so attribute access (``agent.budget.max_cost = ...``) always
@@ -1090,10 +1625,21 @@ class Agent(
         recorded — ``_explicit_roles`` does not exist yet at that point — but
         such an object also has no recorded server fields, so suppression is off
         for it anyway. Hydration resets the set (see ``_record_server_fields``).
+
+        ``builtin_tools`` is normalized here rather than in ``__post_init__`` so
+        that ``agent.builtin_tools = "file"`` and ``agent.save(builtin_tools="file")``
+        get the same list coercion the constructor gives — otherwise a bare string
+        reaches the wire as ``"builtinTools": "file"`` instead of ``["file"]``, and a
+        bash options dict is not checked until save.
         """
         if name == "budget":
             coerced = self._coerce_budget(value, strict=True)
             value = coerced if coerced is not None else Budget()
+            if self._normalize_budget(value):
+                # Plain attribute (not a field); also set during __init__.
+                object.__setattr__(self, "_budget_ever_configured", True)
+        elif name == "builtin_tools":
+            value = _normalize_builtin_tools(value)
         elif name == "tasks":
             # Assignment has to coerce too. Left to ``__post_init__``, a dict
             # assigned afterwards stayed a dict -- and ``dataclass_json`` passes
@@ -1109,6 +1655,14 @@ class Agent(
                 super().__setattr__("graph_version", None)
         elif name == "strategy":
             value = StaticGraphStrategy.from_dict(value) if value is not None else None
+        elif name in _SPEED_KEYS:
+            value = coerce_setting(name, value)
+            if value is not None:
+                # Once set, clearing it has to be sent as null (see build_save_payload).
+                self.__dict__.setdefault("_speed_ever_configured", set()).add(name)
+        elif name in _ENUM_FIELDS and value is not None and not isinstance(value, WireValue):
+            # A backend-decoded string passes through, so a value this SDK predates cannot break reads.
+            value = coerce_enum(value, _ENUM_FIELDS[name], label=name).value
         if name in _ROLE_ATTRS:
             explicit = getattr(self, "_explicit_roles", None)
             if explicit is not None:
@@ -1164,17 +1718,18 @@ class Agent(
         onboarded agent's run. Adding or removing a whole tool is still
         detected; ``save()`` persists changed values unconditionally.
         """
-        original_tools = self.tools
-        original_files = self.files
-        try:
-            self.tools = [self._tool_identity(tool) for tool in original_tools or []]
-            # Files can now hold live File objects (mirrors tools) — reduce them
-            # the same way, or to_dict() would recurse into File's ``context``.
-            self.files = [self._file_identity(file) for file in original_files or []]
-            state = super()._get_serializable_state()
-        finally:
-            self.tools = original_tools
-            self.files = original_files
+        # Serialize a shallow copy instead of swapping fields on ``self``: a swap
+        # and restore races with other threads reading ``is_modified`` on the
+        # same agent and could leave ``self.tools`` as identity dicts (BUG-2553).
+        # Files can now hold live File objects (mirrors tools) — reduce them
+        # the same way, or to_dict() would recurse into File's ``context``.
+        state = self._serialization_view(
+            tools=[self._tool_identity(tool) for tool in self.tools or []],
+            files=[self._file_identity(file) for file in self.files or []],
+        ).to_dict()
+        # The public to_dict() carries the budget for dump/reload, but the budget
+        # has never counted toward ``is_modified``; keep it that way.
+        state.pop("budget", None)
         # ``graph`` and ``strategy`` are excluded from ``to_dict()``, so edits to them are tracked here.
         if self.graph is not None:
             state["graph"] = deepcopy(self.graph.to_dict(validate=False))
@@ -1182,14 +1737,33 @@ class Agent(
             state["graphVersion"] = self.graph_version
         return state
 
+    def _serialization_view(self, **fields: Any) -> "Agent":
+        """Return a shallow copy of this agent with *fields* replaced, for ``to_dict()``.
+
+        Neither ``__init__`` nor ``__setattr__`` runs on the copy, and ``self`` is
+        never mutated, so serializing is safe when several threads share the agent
+        and leaves the agent intact if ``to_dict()`` raises (BUG-2553).
+        """
+        view = copy(self)
+        view.__dict__.update(fields)
+        return view
+
     @staticmethod
     def _tool_identity(tool: Any) -> dict:
-        """Return a stable id/type signature for a tool entry (no param values)."""
+        """Return a stable id/type/timeout signature for a tool entry (no param values).
+
+        ``timeout`` is included because, unlike input values, it has no run-time
+        override: a change only takes effect once saved, so it must count as one.
+        """
         if isinstance(tool, str):
             return {"id": tool}
         if isinstance(tool, dict):
-            return {"id": tool.get("id"), "type": tool.get("type")}
-        return {"id": getattr(tool, "id", None), "type": getattr(tool, "type", None)}
+            return {"id": tool.get("id"), "type": tool.get("type"), "timeout": tool.get("timeout")}
+        return {
+            "id": getattr(tool, "id", None),
+            "type": getattr(tool, "type", None),
+            "timeout": getattr(tool, "timeout", None),
+        }
 
     @staticmethod
     def _file_identity(file: Any) -> dict:
@@ -1212,6 +1786,31 @@ class Agent(
     # ``sync_poll()`` down to ``on_poll``. Listed in ``_RUN_CONTROL_KEYS`` so
     # it is stripped before the payload is built and never reaches the wire.
     _PROGRESS_TRACKER_KWARG: ClassVar[str] = "_progress_tracker"
+
+    # Every run kwarg that a backend body field or an SDK control consumes.
+    # ``budget`` is not a run kwarg, but ``build_run_payload`` already drops a
+    # stray one quietly.
+    _KNOWN_RUN_KWARGS: ClassVar[frozenset] = (
+        AgentRunParams.__required_keys__
+        | AgentRunParams.__optional_keys__
+        | RunnableResourceMixin._RUN_CONTROL_KEYS
+        | {"budget"}
+    )
+
+    def _warn_unrecognised_run_kwargs(self, kwargs: Dict[str, Any]) -> None:
+        """Warn about run kwargs that no backend field or SDK control consumes.
+
+        They are still forwarded unchanged, so nothing that runs today breaks.
+        """
+        unknown = sorted(k for k in kwargs if k not in self._KNOWN_RUN_KWARGS)
+        if unknown:
+            warnings.warn(
+                f"Unrecognised agent run parameter(s): {', '.join(unknown)}. No backend run field or SDK option "
+                "uses them, so they have no effect. To correlate a run, use the returned request_id; 'identifier' "
+                "is the end-user identity, not a run tag.",
+                UserWarning,
+                stacklevel=_caller_stacklevel(),
+            )
 
     def _start_progress_tracker(self, kwargs: Dict[str, Any]) -> Optional[Any]:
         """Build and start a tracker from the progress kwargs; ``None`` if not requested."""
@@ -1321,6 +1920,7 @@ class Agent(
         "max_time": "maxTime",
         "expected_output": "expectedOutput",
         "context_overflow_strategy": "contextOverflowStrategy",
+        **_RUN_SPEED_KEYS,
     }
 
     # snake_case → camelCase wire keys for the nested executionParams.budget object.
@@ -1336,6 +1936,68 @@ class Agent(
     _BUDGET_ITER_CONFLICT_MSG: ClassVar[str] = (
         "Both 'max_iterations' and budget.max_iterations are set; budget.max_iterations takes precedence."
     )
+
+    # Run duration the backend applies when nothing sets one (platform-backend
+    # ``DEFAULT_MAX_DURATION_SECONDS``).
+    _SERVER_DEFAULT_MAX_DURATION_SECONDS: ClassVar[float] = 600
+    # Waited on top of the run's duration: queueing, setup and result delivery.
+    _POLL_TIMEOUT_ALLOWANCE_SECONDS: ClassVar[float] = 120
+    # ``run(timeout=None)`` means "derive the poll budget from the run's
+    # duration" here (see _default_poll_timeout), so it passes validation.
+    _POLL_TIMEOUT_NONE_IS_DEFAULT: ClassVar[bool] = True
+    # Consumed by before_save, not an attribute (see BaseResource.save).
+    _SAVE_OPTION_KWARGS: ClassVar[frozenset] = frozenset({"as_draft"})
+
+    def _run_duration_seconds(
+        self,
+        execution_params: Optional[Dict[str, Any]] = None,
+        session_config: Optional[Any] = None,
+    ) -> float:
+        """The run duration the backend will resolve, in the same precedence order.
+
+        A direct run sends the agent's ``budget`` as the run budget, so it ranks
+        it above the run's ``max_time``. A session run is driven by the session's
+        config (run overrides are already applied to it), which ranks above the
+        agent's stored budget. Either way the backend's default comes last.
+        """
+        agent_duration = self._normalize_budget(getattr(self, "budget", None) or Budget()).get("maxDurationSeconds")
+        if session_config is None:
+            params = {self._EXEC_PARAMS_MAP.get(k, k): v for k, v in (execution_params or {}).items()}
+            run_budget = params.get("budget")
+            run_duration = (
+                self._normalize_budget(run_budget).get("maxDurationSeconds")
+                if isinstance(run_budget, (dict, Budget))
+                else None
+            )
+            # The caller's run budget wins over the agent's (see ``_merge_run_budget``).
+            candidates: List[Any] = [run_duration, agent_duration, params.get("maxTime")]
+        else:
+            if isinstance(session_config, dict):
+                session_budget = session_config.get("budget")
+                session_params = session_config.get("execution_params") or session_config.get("executionParams")
+            else:
+                session_budget = getattr(session_config, "budget", None)
+                session_params = getattr(session_config, "execution_params", None)
+            session_params = {self._EXEC_PARAMS_MAP.get(k, k): v for k, v in (session_params or {}).items()}
+            candidates = [
+                # A budget the caller put in the run's execution_params wins (see ``_merge_run_budget``).
+                self._normalize_budget(session_params.get("budget") or {}).get("maxDurationSeconds"),
+                self._normalize_budget(session_budget or {}).get("maxDurationSeconds"),
+                session_params.get("maxTime"),
+                agent_duration,
+            ]
+        for value in candidates:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return float(value)
+        return float(self._SERVER_DEFAULT_MAX_DURATION_SECONDS)
+
+    def _default_poll_timeout(self, kwargs: Dict[str, Any], session_config: Optional[Any] = None) -> float:
+        """The caller's ``timeout``, else the run's duration plus the poll allowance."""
+        timeout = kwargs.get("timeout")
+        if timeout is not None:
+            return timeout
+        duration = self._run_duration_seconds(kwargs.get("execution_params"), session_config)
+        return duration + self._POLL_TIMEOUT_ALLOWANCE_SECONDS
 
     @classmethod
     def _normalize_budget(cls, budget: Union[Dict, "Budget"]) -> dict:
@@ -1353,6 +2015,43 @@ class Agent(
         normalized = {cls._BUDGET_PARAMS_MAP.get(k, k): v for k, v in raw.items()}
         # Never emit null fields.
         return {k: v for k, v in normalized.items() if v is not None}
+
+    @classmethod
+    def _merge_run_budget(cls, base: dict, run_budget: Any, *, stacklevel: int) -> dict:
+        """Merge the caller's run budget over ``base`` (a camelCase wire dict), field by field.
+
+        A field the caller sets for the run wins. The other fields keep their value
+        in ``base`` (the agent's or the session's budget). A ``None`` field counts as
+        not set. A key that is not a budget field is not sent, with a warning: the
+        caller asked for a cap that the run would otherwise not have.
+
+        Args:
+            base: The budget the run gets without the caller's run budget.
+            run_budget: ``execution_params["budget"]``: a ``Budget``, a dict with
+                snake_case or camelCase keys, or ``None``.
+            stacklevel: The ``warnings.warn`` stacklevel as counted from the function
+                that calls this helper. It points the warning at the caller's ``run``.
+
+        Returns:
+            dict: The merged camelCase wire dict. ``base`` is not changed.
+
+        Raises:
+            TypeError: If *run_budget* is neither ``None``, a dict, nor a ``Budget``.
+        """
+        if run_budget is None:
+            return dict(base)
+        if not isinstance(run_budget, (dict, Budget)):
+            raise TypeError(f"execution_params['budget'] must be a Budget or a dict, got {type(run_budget).__name__}")
+        run = cls._normalize_budget(run_budget)
+        unknown = sorted(key for key in run if key not in cls._BUDGET_PARAMS_MAP.values())
+        if unknown:
+            warnings.warn(
+                f"execution_params['budget'] has unknown field(s) {', '.join(unknown)}. They are not sent. "
+                f"Accepted fields: {', '.join(_BUDGET_FIELDS)}.",
+                UserWarning,
+                stacklevel=stacklevel + 1,
+            )
+        return {**base, **{key: value for key, value in run.items() if key not in unknown}}
 
     @classmethod
     def _coerce_budget(cls, budget: Optional[Union[Dict, "Budget"]], strict: bool = False) -> Optional["Budget"]:
@@ -1420,6 +2119,9 @@ class Agent(
         normalized["maxIterations"] = max_iterations
         return normalized, False
 
+    # Decorated here as well as on the base ``run``: the ``session=`` path
+    # returns before reaching ``super().run`` (BUG-1452).
+    @_deprecates_per_call_api_key
     def run(self, *args: Any, **kwargs: Unpack[AgentRunParams]) -> AgentRunResult:
         """Run the agent with optional progress display.
 
@@ -1440,7 +2142,10 @@ class Agent(
                            progress tracking is disabled.
             progress_verbosity: Detail level 1-3 (default: 1)
             progress_truncate: Truncate long text (default: True)
-            **kwargs: Additional run parameters
+            **kwargs: Additional run parameters declared on
+                :class:`AgentRunParams` (for example ``identifier``, the
+                end-user identity). Unrecognised keys emit a ``UserWarning``:
+                they are still forwarded, but the backend ignores them.
 
         Returns:
             AgentRunResult: The result of the agent execution
@@ -1448,6 +2153,11 @@ class Agent(
         if len(args) > 0:
             kwargs["query"] = args[0]
             args = args[1:]
+
+        self._warn_unrecognised_run_kwargs(kwargs)
+
+        # Before either path posts (and bills) the run (BUG-1095).
+        self._validate_poll_kwargs(kwargs)
 
         session = kwargs.pop("session", None)
         if session is not None:
@@ -1475,7 +2185,13 @@ class Agent(
         Args:
             *args: Positional arguments (first arg is treated as query)
             query: The query to run
-            **kwargs: Additional run parameters
+            session: Run within a conversation thread, as in :meth:`run`: a
+                :class:`~aixplain.v2.session.Session` or a session id. The user
+                message is posted and the run it starts is not awaited.
+            **kwargs: Additional run parameters declared on
+                :class:`AgentRunParams` (for example ``identifier``, the
+                end-user identity). Unrecognised keys emit a ``UserWarning``:
+                they are still forwarded, but the backend ignores them.
 
         Returns:
             AgentRunResult: The result of the agent execution. Use ``result.url``
@@ -1492,22 +2208,37 @@ class Agent(
 
                 r = agent.run_async("hi")
                 agent.sync_poll(r.url, progress_format="status")
+
+            The poll does not know the budget of a ``session``. If the session
+            allows long runs, pass ``timeout=`` to ``sync_poll``.
         """
         if len(args) > 0:
             kwargs["query"] = args[0]
             args = args[1:]
 
-        if kwargs.pop("session", None) is not None:
-            raise NotImplementedError(
-                "session=… runs are sync-only for now; use agent.run(...) or "
-                "session.add_message() + session.messages() directly."
-            )
+        self._warn_unrecognised_run_kwargs(kwargs)
+
+        session = kwargs.pop("session", None)
 
         if kwargs.get("progress_format") is not None:
             logger.warning(
                 "run_async() ignores progress_format: it returns once the run is submitted, so there is "
                 "nothing to display. Pass it to the poll instead: sync_poll(result.url, progress_format=...)."
             )
+
+        if session is not None:
+            early_result, session, user_msg = self._submit_session_message(session, kwargs)
+            if early_result is not None:
+                return early_result
+            result = AgentRunResult(
+                status=ResponseStatus.IN_PROGRESS.value,
+                completed=False,
+                url=self._resolve_poll_url(user_msg.request_id),
+                session_id=session.id,
+                request_id=user_msg.request_id,
+            )
+            result._context = self.context
+            return result
 
         return super().run_async(**kwargs)
 
@@ -1549,7 +2280,9 @@ class Agent(
         Returns:
             AgentRunResult with current execution status.
         """
-        return super().poll(self._resolve_poll_url(poll_url), timeout=timeout)
+        result = super().poll(self._resolve_poll_url(poll_url), timeout=timeout)
+        result._context = self.context
+        return result
 
     def _operation_failed_error(self, response: Dict[str, Any]) -> AgentRunFailedError:
         """Build the error for a ``FAILED`` agent run, keeping its structured error and warnings."""
@@ -1588,6 +2321,7 @@ class Agent(
             AgentRunResult with final execution status.
         """
         poll_url = self._resolve_poll_url(poll_url)
+        kwargs["timeout"] = self._default_poll_timeout(kwargs)
         if self._PROGRESS_TRACKER_KWARG in kwargs:
             # An enclosing run() owns the display (or chose not to have one);
             # it feeds, finishes and stops the tracker.
@@ -1653,6 +2387,8 @@ class Agent(
 
         Raises:
             ResourceError: If the agent has been deleted.
+            ValidationError: If an enum attribute shortcut has an unknown value, or a
+                ``builtin_tools`` entry or a tool's ``timeout`` is invalid.
             ValueError: If child components are not saved and save_subcomponents is False
         """
         # Guard before any child component is saved and before before_save()
@@ -1660,6 +2396,24 @@ class Agent(
         # backend at all (BUG-1093).
         if self.id or self.is_deleted:
             self._ensure_saveable()
+
+        for attr, enum_cls in _ENUM_FIELDS.items():
+            if kwargs.get(attr) is not None and not isinstance(kwargs[attr], WireValue):
+                coerce_enum(kwargs[attr], enum_cls, label=attr)
+
+        # Here rather than in build_save_payload(): super().save() runs inside
+        # with_hooks, which turns any other exception into a ResourceError.
+        # Before _save_subcomponents(), so an invalid timeout saves nothing.
+        self._validate_tool_timeouts()
+
+        # Check builtin_tools here, so a bad entry raises ValidationError itself rather than
+        # the generic save error, and before any child component is saved. Entries added in
+        # place (``agent.builtin_tools.append(...)``) never passed through ``__setattr__``.
+        _encode_builtin_tools(_normalize_builtin_tools(kwargs.get("builtin_tools", self.builtin_tools)))
+
+        # The speed settings too, for the same reasons.
+        for name in _SPEED_KEYS:
+            setting_to_wire(name, kwargs.get(name, getattr(self, name)))
 
         save_subcomponents = kwargs.pop("save_subcomponents", False)
 
@@ -1670,6 +2424,8 @@ class Agent(
         # Validate that all dependencies are saved before proceeding
         self._validate_dependencies()
 
+        self._update_response_tools: Optional[List[Any]] = None
+
         # Capture names before save because the backend response can rebuild self.tools without Integration objects.
         unconnected_integration_names = self._get_unconnected_integration_names()
 
@@ -1677,10 +2433,28 @@ class Agent(
         # overrides the caller set): a create response would otherwise replace
         # ``self.tools`` with backend dicts and drop those mutations.
         pre_save_tools = list(self.tools) if self.tools else []
+        pre_save_tools_ref = self.tools
         pre_save_graph = (self.graph, self.strategy, self.graph_version)
+        # The roster was synced from the public list by _validate_dependencies().
+        pre_save_agents = list(getattr(self, "_original_agents", None) or [])
 
-        # Call the parent save method
-        saved_agent = super().save(*args, **kwargs)
+        # before_save() flips the local status to DRAFT/ONBOARDED before the
+        # request is sent (the payload carries it). If the server never accepts
+        # the save, the local copy must not claim it did, or the next run()
+        # blames an "onboarded" agent that is still a draft on the server.
+        previous_status = self.status
+        try:
+            saved_agent = super().save(*args, **kwargs)
+        except BaseException:
+            self.status = previous_status
+            raise
+
+        # The platform's copy of the tools: a create parses the response into
+        # ``self.tools``; an update keeps the response's tools aside (_update).
+        if self.tools is not pre_save_tools_ref:
+            stored_tools: Optional[List[Any]] = list(self.tools or [])
+        else:
+            stored_tools = self._update_response_tools
 
         # A create response that does not echo the graph would otherwise leave it None,
         # and the next save() would send no graph.
@@ -1692,11 +2466,19 @@ class Agent(
             if self._server_omitted("graphVersion"):
                 self.graph_version = pre_save_graph[2] or "1"
 
+        # A create response that does not echo ``agents`` would hydrate an empty
+        # public roster, which the next sync would read as "cleared" and the
+        # next save() would send as ``agents: []`` (BUG-1457).
+        if pre_save_agents and self._server_omitted("agents"):
+            self._original_agents = pre_save_agents
+            self.agents = [self._agent_reference_id(agent) for agent in pre_save_agents]
+
         # Restore the caller's tool objects, then re-hydrate any dict entries so
         # ``agent.tools[i]`` stays a mutable Tool/Model object after save.
         self.tools = pre_save_tools
         self._hydrate_tools()
         self._original_tools = list(self.tools) if self.tools else []
+        self._reconcile_tool_timeouts(pre_save_tools, stored_tools)
 
         # Re-baseline the saved state against the restored tool objects. The
         # parent save() captured it mid-flow from the response dicts; without
@@ -1706,6 +2488,69 @@ class Agent(
 
         self._warn_for_unconnected_integrations(unconnected_integration_names)
         return saved_agent
+
+    def _update(self, resource_path: str, payload: dict) -> None:
+        """Update the agent, keeping the response's tools for ``_reconcile_tool_timeouts``."""
+        response = self.context.client.request("put", f"{resource_path}/{self.encoded_id}", json=payload)
+        tools = response.get("tools") if isinstance(response, dict) else None
+        self._update_response_tools = tools if isinstance(tools, list) else None
+
+    def _validate_tool_timeouts(self) -> None:
+        """Raise ``ValidationError`` for any tool whose ``timeout`` is not a positive number of seconds."""
+        for tool in self.tools or []:
+            timeout = tool.get("timeout") if isinstance(tool, dict) else getattr(tool, "timeout", None)
+            if timeout is not None:
+                _validate_tool_timeout(timeout, warn=False)
+
+    @staticmethod
+    def _reconcile_tool_timeouts(sent_tools: List[Any], stored_tools: Optional[List[Any]]) -> None:
+        """Check each tool's ``timeout`` against the platform's copy of the agent's tools.
+
+        Warns when a timeout the caller set was not stored: the local tool
+        keeps its value, so without this the agent would look saved with a
+        timeout the platform will not apply. Then records the stored value on
+        each tool object, so that unsetting it later sends the explicit
+        ``None`` that clears it (see ``Model.as_tool``) rather than an omitted
+        key the platform keeps the old value for.
+
+        ``stored_tools`` is ``None`` when the response carried no tools. The
+        sent value is then recorded as stored: the worst case is a later
+        ``None`` sent for a value that was never stored, which changes nothing.
+        """
+
+        def id_and_timeout(tool: Any) -> tuple:
+            # The response may still be dicts or already hydrated into Tool/Model objects.
+            if isinstance(tool, dict):
+                return tool.get("id") or tool.get("assetId"), tool.get("timeout")
+            return getattr(tool, "id", None), getattr(tool, "timeout", None)
+
+        if stored_tools is None:
+            for tool in sent_tools:
+                if hasattr(tool, "_platform_timeout"):
+                    tool._platform_timeout = tool.timeout
+            return
+
+        stored = dict(
+            id_and_timeout(Agent._tool_entry_from_backend(entry))
+            for entry in stored_tools
+            if not isinstance(entry, str)
+        )
+        for tool in sent_tools:
+            if isinstance(tool, str):
+                continue
+            tool_id, timeout = id_and_timeout(tool)
+            if tool_id not in stored:
+                continue
+            if timeout is not None and stored[tool_id] is None:
+                warnings.warn(
+                    f"Warning: the platform did not store the timeout set on tool '{tool_id}', so agent "
+                    "runs will use the platform default for it.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            if hasattr(tool, "_platform_timeout"):
+                tool._platform_timeout = stored[tool_id]
+                tool._clear_timeout = False
 
     def _warn_for_unconnected_integrations(self, integration_names: Optional[List[str]] = None) -> None:
         """Warn when an agent is saved with integration definitions that need connection."""
@@ -1744,6 +2589,7 @@ class Agent(
         """Recursively save all unsaved child components."""
         self._sync_file_references()
         self._sync_skill_references()
+        self._sync_agent_references()
         failed_components = []
 
         # Save tools
@@ -1803,6 +2649,7 @@ class Agent(
         """Validate that all child components are saved before running."""
         self._sync_file_references()
         self._sync_skill_references()
+        self._sync_agent_references()
         unsaved_components = []
 
         # Check tools
@@ -1849,6 +2696,7 @@ class Agent(
         """Validate that all child components are saved."""
         self._sync_file_references()
         self._sync_skill_references()
+        self._sync_agent_references()
         unsaved_components = []
 
         # Check tools
@@ -1948,8 +2796,14 @@ class Agent(
 
         response_data = _flatten_asset_info(dict(response_data)) if isinstance(response_data, dict) else response_data
 
-        duplicated = Agent.from_dict(response_data)
+        duplicated = type(self).from_dict(response_data)
         duplicated.context = self.context
+        # An unbound class has no class-level context, so __post_init__ skipped
+        # tool/file hydration; redo it now that the context is bound, so the
+        # duplicate's tools are Tool/Model objects exactly like get() returns.
+        duplicated._hydrate_tools()
+        duplicated._hydrate_files()
+        duplicated._original_tools = list(duplicated.tools) if duplicated.tools else []
         # Record which keys the duplicate response carried, like get()/search()
         # do: without this the duplicate has no provenance and a later save()
         # would PUT the SDK default model over whatever the platform gave the
@@ -1963,22 +2817,112 @@ class Agent(
     def search(
         cls: type["Agent"],
         query: Optional[str] = None,
-        **kwargs: Unpack[BaseSearchParams],
+        **kwargs: Unpack[AgentSearchParams],
     ) -> "Page[Agent]":
         """Search agents with optional query and filtering.
 
         Args:
             query: Optional search query string
-            **kwargs: Additional search parameters (ownership, status, etc.)
+            **kwargs: Additional search parameters: ``status`` (a single
+                ``"draft"`` or ``AssetStatus.ONBOARDED``), ``sort_by``,
+                ``sort_order``, ``page_number``, ``page_size``.
 
         Returns:
             Page of agents matching the search criteria
+
+        Raises:
+            ValidationError: If an unsupported filter is passed.
+
+        Warns:
+            FutureWarning: For ``ownership``, which ``v2/agents/paginate`` does
+                not read, and for a ``status`` other than one ``draft`` or
+                ``onboarded`` value, which it rejects; neither is sent.
         """
         # If query is provided, add it to kwargs
         if query is not None:
             kwargs["query"] = query
 
         return super().search(**kwargs)
+
+    #: Keys ``Agent.search`` accepts; anything else raises ``ValidationError``
+    #: instead of being dropped silently (BUG-1459).
+    _SEARCH_KNOWN_KEYS: ClassVar[frozenset] = frozenset(
+        {
+            "query",
+            "ownership",
+            "sort_by",
+            "sort_order",
+            "status",
+            "page_number",
+            "page_size",
+            "resource_path",
+            "paginate_items_key",
+            "strict",
+            "api_key",
+        }
+    )
+
+    #: Statuses ``v2/agents/paginate`` accepts: a single scalar, one of these
+    #: (``AgentPaginateInput.status``). Lists and other values are rejected by
+    #: the backend, so they warn and are not sent.
+    _SEARCH_STATUS_VALUES: ClassVar[frozenset] = frozenset({AssetStatus.DRAFT.value, AssetStatus.ONBOARDED.value})
+
+    @classmethod
+    def _populate_filters(cls, params: dict) -> dict:
+        """Build the ``v2/agents/paginate`` request body.
+
+        The endpoint (``AgentPaginateInput``) sorts through
+        ``sort: [{field, dir}]`` and filters by a single ``status``
+        (``draft`` or ``onboarded``); it reads neither ``sortBy``/``sortOrder``
+        nor ``ownership`` (BUG-1459).
+
+        Raises:
+            ValidationError: If ``params`` carries an unsupported filter.
+
+        Warns:
+            FutureWarning: When ``ownership`` is passed, or ``status`` is not a
+                single ``draft``/``onboarded`` value; it is dropped.
+        """
+        unknown = set(params) - cls._SEARCH_KNOWN_KEYS
+        if unknown:
+            raise ValidationError(f"{cls.__name__}.search() received unsupported filter(s): {sorted(unknown)}")
+
+        filters = super()._populate_filters(params)
+        filters.pop("sortBy", None)
+        filters.pop("sortOrder", None)
+        if filters.pop("ownership", None) is not None:
+            warnings.warn(
+                f"{cls.__name__}.search(): filter(s) ['ownership'] are not supported by the backend and were "
+                "ignored; they will raise in a future release.",
+                FutureWarning,
+                stacklevel=4,
+            )
+
+        sort_by = params.get("sort_by")
+        sort_order = params.get("sort_order")
+        if sort_by is not None or sort_order is not None:
+            filters["sort"] = [
+                {
+                    "field": _model_sort_field("name" if sort_by is None else sort_by),
+                    "dir": _sort_direction("ASC" if sort_order is None else sort_order),
+                }
+            ]
+
+        status = params.get("status")
+        if status is not None:
+            values = _filter_values(status) if isinstance(status, (list, tuple, set)) else [_filter_value(status)]
+            values = list(dict.fromkeys(values))
+            if len(values) == 1 and values[0] in cls._SEARCH_STATUS_VALUES:
+                filters["status"] = values[0]
+            else:
+                warnings.warn(
+                    f"{cls.__name__}.search(): status={status!r} is not supported by the backend and was ignored; "
+                    f"pass a single status, one of {sorted(cls._SEARCH_STATUS_VALUES)}. This will raise in a "
+                    "future release.",
+                    FutureWarning,
+                    stacklevel=4,
+                )
+        return filters
 
     @classmethod
     def _normalize_tool_for_api(cls, tool: Any) -> dict:
@@ -2000,7 +2944,7 @@ class Agent(
           through; a bare ``{"id": ...}`` attach dict is resolved for its type.
         """
         if isinstance(tool, ToolableMixin):
-            return cls._normalize_tool_dict_for_api(tool.as_tool())
+            return cls._normalize_tool_dict_for_api(cls._apply_stored_tool_fields(tool, dict(tool.as_tool())))
         if isinstance(tool, str):
             return cls._normalize_tool_dict_for_api(cls._resolve_tool_entry(tool))
         if isinstance(tool, dict):
@@ -2010,6 +2954,24 @@ class Agent(
         raise ValueError(
             f"A tool must be a Tool, Model, ToolableMixin instance, a string id, or a dictionary, got {type(tool)}."
         )
+
+    @staticmethod
+    def _apply_stored_tool_fields(tool: Any, snapshot: dict) -> dict:
+        """Back-fill a hydrated model tool's stored supplier/function/version.
+
+        Only values ``as_tool()`` filled from a default (no vendor set, or a
+        ``None``/empty function or version) are replaced; anything the caller set
+        on the object wins.
+        """
+        stored = getattr(tool, "_agent_tool_stored_fields", None) or {}
+        for key, value in stored.items():
+            if key == "supplier":
+                vendor = getattr(tool, "vendor", None)
+                if not getattr(vendor, "code", None):
+                    snapshot[key] = value
+            elif snapshot.get(key) in (None, ""):
+                snapshot[key] = value
+        return snapshot
 
     @classmethod
     def _resolve_tool_entry(cls, tool_id: str, attach: Optional[dict] = None) -> dict:
@@ -2145,6 +3107,32 @@ class Agent(
             return entry
 
     @staticmethod
+    def _tool_entry_from_backend(entry: Any) -> Any:
+        """Clean the ``timeout`` of a tool entry in an agent record from the backend.
+
+        A stored value is not the caller's input, so one ``as_tool()`` would
+        reject is logged and dropped instead of failing the agent's next save,
+        and a numeric string is coerced, as the agent runtime accepts it.
+        Caller-supplied tool dicts never pass through here; they are validated
+        strictly when the agent is saved. A stored ``null`` means "unset" and
+        is dropped, so it is not taken for a caller's ``"timeout": None``,
+        which asks for the stored value to be cleared.
+        """
+        if not isinstance(entry, dict) or "timeout" not in entry:
+            return entry
+        raw = entry["timeout"]
+        cleaned = dict(entry)
+        if raw is None:
+            del cleaned["timeout"]
+            return cleaned
+        try:
+            cleaned["timeout"] = _validate_tool_timeout(float(raw) if isinstance(raw, str) else raw, warn=False)
+        except (ValidationError, ValueError):
+            logger.warning("Ignoring invalid stored timeout %r on tool %r.", raw, entry.get("id"))
+            del cleaned["timeout"]
+        return cleaned
+
+    @staticmethod
     def _build_model_tool(entry: dict, context: Any, parameters: Any) -> Any:
         """Build a bound ``Model`` from a tool dict, seeding inputs from ``parameters``.
 
@@ -2174,7 +3162,15 @@ class Agent(
             description=entry.get("description"),
             params=params or None,
         )
+        model.timeout = model._platform_timeout = entry.get("timeout")
+        model._clear_timeout = "timeout" in entry and entry["timeout"] is None
         model.context = context
+        # The rebuilt Model has no vendor/function/version, so as_tool() would
+        # re-save it with defaults. Remember what the backend stored (a plain
+        # attribute, not a dataclass field) for _normalize_tool_for_api.
+        model._agent_tool_stored_fields = {
+            key: entry[key] for key in _MODEL_TOOL_STORED_FIELDS if entry.get(key) not in (None, "")
+        }
         return model
 
     @staticmethod
@@ -2193,6 +3189,8 @@ class Agent(
             name=entry.get("name"),
             description=entry.get("description"),
         )
+        tool.timeout = tool._platform_timeout = entry.get("timeout")
+        tool._clear_timeout = "timeout" in entry and entry["timeout"] is None
         tool.context = context
 
         actions_map: Dict[str, Action] = {}
@@ -2222,6 +3220,10 @@ class Agent(
             # offline. Also scope allowed_actions so as_tool() serializes them.
             tool.__dict__["actions"] = Actions(actions_map)
             tool.allowed_actions = list(actions_map.keys())
+        # The stored scope, not the snapshot's keys, is what the agent enables (ENG-4055).
+        stored_actions = entry.get("actions")
+        if isinstance(stored_actions, list) and stored_actions:
+            tool.allowed_actions = list(stored_actions)
         return tool
 
     @staticmethod
@@ -2240,6 +3242,9 @@ class Agent(
                 # definitions (current input values included); normalize each
                 # definition's keys to camelCase.
                 result[api_key] = [Agent._normalize_parameter_for_api(p) for p in v]
+            elif api_key == "timeout" and v is not None:
+                # A plain dict entry skips ``as_tool()``, so validate it here too.
+                result[api_key] = _validate_tool_timeout(v)
             else:
                 result[api_key] = v
         return result
@@ -2269,7 +3274,14 @@ class Agent(
 
     @staticmethod
     def _input_values_for_api(inputs: Any) -> Dict[str, Any]:
-        """Extract changed/non-null model input values into a plain dict."""
+        """Extract non-null model input values into a plain dict.
+
+        A value equal to the model's catalog default keeps the camelCase name, which the
+        agent engine ignores for ``topP``, ``topK`` and ``maxTokens``: only a value that
+        differs from the default may alter how the agent runs. That includes a value set
+        explicitly to the default and one restored by ``inputs.reset()``: both are still
+        sent under the ignored name, so they have no effect.
+        """
         if inputs is None:
             return {}
 
@@ -2278,7 +3290,35 @@ class Agent(
         else:
             raw = {key: value for key, value in vars(inputs).items() if not key.startswith("_")}
 
-        return {Agent._snake_to_camel(key): value for key, value in raw.items() if value is not None}
+        names = {
+            key: Agent._snake_to_camel(key)
+            if Agent._is_catalog_default(inputs, key, value)
+            else Agent._model_input_wire_name(key)
+            for key, value in raw.items()
+        }
+        return {names[key]: value for key, value in raw.items() if value is not None}
+
+    @staticmethod
+    def _is_catalog_default(inputs: Any, key: str, value: Any) -> bool:
+        """Whether *value* is the default the model's catalog entry gave this input."""
+        from .actions import Inputs
+
+        spec = inputs.get(key) if isinstance(inputs, Inputs) else None
+        default = getattr(spec, "_default_value", None)
+        return default is not None and value == default
+
+    # The agent engine reads these three in snake_case only; a camelCase name is dropped there.
+    _SNAKE_CASE_MODEL_INPUTS: ClassVar[Dict[str, str]] = {
+        "topP": "top_p",
+        "topK": "top_k",
+        "maxTokens": "max_tokens",
+    }
+
+    @staticmethod
+    def _model_input_wire_name(name: str) -> str:
+        """The name an agent's model input is sent under: camelCase but for the ones the engine reads in snake_case."""
+        camel = Agent._snake_to_camel(name)
+        return Agent._SNAKE_CASE_MODEL_INPUTS.get(camel, camel)
 
     @staticmethod
     def _snake_to_camel(name: str) -> str:
@@ -2454,11 +3494,12 @@ class Agent(
         """Build the payload for the save action."""
         self._sync_file_references()
         self._sync_skill_references()
+        self._sync_agent_references()
         # Import Inspector from v2 module
         from .inspector import Inspector
 
         # Pre-serialize inspectors before to_dict() to avoid dataclass_json issues
-        original_inspectors = self.inspectors
+        serialized_inspectors = self.inspectors
         if self.inspectors:
             serialized_inspectors = []
             for inspector in self.inspectors:
@@ -2468,32 +3509,26 @@ class Agent(
                     serialized_inspectors.append(inspector)
                 else:
                     raise ValueError(f"Inspector must be Inspector or dict, got {type(inspector)}")
-            self.inspectors = serialized_inspectors
 
         # Pre-serialize inspector_targets to strings
-        original_inspector_targets = self.inspector_targets
+        serialized_targets = self.inspector_targets
         if self.inspector_targets:
-            self.inspector_targets = [
+            serialized_targets = [
                 target if isinstance(target, str) else str(target) for target in self.inspector_targets
             ]
 
         # Null out tools and files before to_dict(): dataclass_json would otherwise
         # recurse into Tool/Model/File objects (which raise on their ``context``
         # descriptor). The real payloads are rebuilt from ``self.tools`` /
-        # ``self._original_files`` below.
-        original_tools = self.tools
-        self.tools = []
-        original_files_field = self.files
-        self.files = []
-
-        # Now call to_dict() with inspectors and inspector_targets already serialized
-        payload = self.to_dict()
-
-        # Restore original values
-        self.inspectors = original_inspectors
-        self.inspector_targets = original_inspector_targets
-        self.tools = original_tools
-        self.files = original_files_field
+        # ``self._original_files`` below. The overrides go on a shallow copy, never
+        # on ``self``, so a concurrent reader or a failing to_dict() cannot leave
+        # the agent with emptied fields (BUG-2553).
+        payload = self._serialization_view(
+            inspectors=serialized_inspectors,
+            inspector_targets=serialized_targets,
+            tools=[],
+            files=[],
+        ).to_dict()
 
         # Budget is the single source of truth for the persisted iteration cap.
         # Drop the deprecated standalone ``maxIterations`` and emit the persisted
@@ -2501,11 +3536,24 @@ class Agent(
         # ``budget`` field is ``exclude=lambda v: True`` so ``to_dict()`` never
         # emits it — we build the wire shape explicitly below.)
         payload.pop("maxIterations", None)
+        # The public to_dict() now carries the budget too; rebuild it here.
+        payload.pop("budget", None)
         budget = getattr(self, "budget", None)
-        if budget is not None:
-            normalized_budget = self._normalize_budget(budget)
-            if normalized_budget:
-                payload["budget"] = normalized_budget
+        normalized_budget = self._normalize_budget(budget) if budget is not None else {}
+        if normalized_budget:
+            payload["budget"] = normalized_budget
+            # Covers in-place edits (``agent.budget.max_cost = 5``) too.
+            self._budget_ever_configured = True
+        elif getattr(self, "_budget_ever_configured", False):
+            # A budget that was set (or fetched) and is now cleared must still be
+            # sent, as an explicit empty budget, or a merging backend keeps the
+            # old cap. Mirrors ``_files_ever_configured`` below.
+            payload["budget"] = {}
+
+        # ``to_dict()`` carries the speed settings that are set. One that was set (or
+        # fetched) and is now None is sent as null: left out, the backend keeps it.
+        for name in getattr(self, "_speed_ever_configured", ()):
+            payload.setdefault(_SPEED_KEYS[name], None)
 
         # Convert {{var}} to {var} in instructions and description for backend compatibility (v1 format)
         # User writes: {{language}} → Backend receives: {language}
@@ -2543,20 +3591,18 @@ class Agent(
             payload.pop("graph", None)
             payload.pop("strategy", None)
 
-        # Convert agents to API format, resolving IDs from original objects
-        if hasattr(self, "_original_agents") and self._original_agents:
-            converted_agents = []
-            for agent in self._original_agents:
-                if isinstance(agent, str):
-                    agent_id = agent
-                elif isinstance(agent, dict):
-                    agent_id = agent.get("id")
-                else:
-                    agent_id = agent.id  # Get current ID from Agent object
-                if not agent_id:
-                    raise ValueError("All agents must be saved before saving the team agent.")
-                converted_agents.append({"id": agent_id, "inspectors": []})
-            payload["agents"] = converted_agents
+        # Convert agents to API format, resolving IDs from original objects.
+        # Always set the key from the synced roster so an emptied team sends
+        # ``agents: []`` (a plain agent already serializes ``agents: []``).
+        converted_agents = []
+        for agent in getattr(self, "_original_agents", None) or []:
+            agent_id = self._agent_reference_id(agent)
+            if not agent_id:
+                raise ValueError("All agents must be saved before saving the team agent.")
+            # A fetched member keeps the inspectors the backend stored for it.
+            member_inspectors = list(agent.get("inspectors") or []) if isinstance(agent, dict) else []
+            converted_agents.append({"id": agent_id, "inspectors": member_inspectors})
+        payload["agents"] = converted_agents
 
         # Convert skills to API format. Skills follow the same wire design as
         # tools: each is sent as an object (via as_tool()), never a bare id.
@@ -2633,10 +3679,18 @@ class Agent(
         kwargs = {k: v for k, v in kwargs.items() if k not in self._RUN_CONTROL_KEYS}
 
         # Extract execution_params if provided, otherwise use defaults
-        execution_params = kwargs.pop("execution_params", {})
+        # ``or {}``: the parameter is typed Optional, so an explicit None means "none".
+        execution_params = kwargs.pop("execution_params", None) or {}
 
         # Normalize snake_case keys to camelCase for the API
         execution_params = {self._EXEC_PARAMS_MAP.get(k, k): v for k, v in execution_params.items()}
+        for key, attr in _ENUM_EXEC_PARAMS.items():
+            if execution_params.get(key) is not None and not isinstance(execution_params[key], WireValue):
+                execution_params[key] = coerce_enum(execution_params[key], _ENUM_FIELDS[attr], label=attr).value
+        # Only the speed settings the caller passed for this run. The saved ones reach
+        # the engine with the agent; a run value wins over them, so copying this
+        # object's values here would undo a change saved elsewhere.
+        execution_params = run_params_to_wire(execution_params)
 
         # Set default values for execution_params if not provided.
         # No ``maxIterations`` default: the iteration cap now travels inside
@@ -2679,10 +3733,17 @@ class Agent(
         # ``getattr`` (not ``self.budget``) mirrors the defensive reads above so a
         # test-constructed agent (``Agent.__new__`` bypassing ``__init__``) still
         # works; a missing/None budget is treated as an empty one.
-        budget = getattr(self, "budget", None) or Budget()
+        # The caller's own ``execution_params["budget"]`` is merged over it field by
+        # field: a cap the caller sets for this run wins, the others come from the agent.
+        run_budget = execution_params.pop("budget", None)
+        budget = self._merge_run_budget(
+            self._normalize_budget(getattr(self, "budget", None) or Budget()),
+            run_budget,
+            stacklevel=_caller_stacklevel() if run_budget is not None else 1,
+        )
 
         # Deprecated run-time ``max_iterations`` exec param: fold into the run-time
-        # budget (the agent's budget wins on conflict) and stop emitting a standalone
+        # budget (the budget wins on conflict) and stop emitting a standalone
         # ``executionParams.maxIterations``. ``max_iterations`` is not in
         # ``_EXEC_PARAMS_MAP``, so a snake_case key passes through unmapped — accept
         # both spellings here (mirrors ExecutionConfig.to_api_dict in session.py).
@@ -2692,20 +3753,21 @@ class Agent(
         if deprecated_iterations is not None:
             # Point past the SDK run plumbing (build_run_payload ->
             # _post_and_handle_run -> _submit_with_retries ->
-            # RunnableResourceMixin.run -> Agent.run) to the user's agent.run(...)
-            # call site. The conflict warning (below) is emitted from this same
-            # frame, so it shares the stacklevel. ``_submit_with_retries`` is the
-            # POST-only retry boundary added for BUG-1090; it sits on both the
-            # run and run_async paths, so both stay at this depth.
+            # RunnableResourceMixin.run -> Agent.run, plus any decorator
+            # wrappers) to the user's agent.run(...) call site. Computed rather
+            # than hard-coded, so a frame added to that chain cannot silently
+            # re-attribute the warning to SDK code. The conflict warning (below)
+            # is emitted from this same frame, so it shares the stacklevel.
+            stacklevel = _caller_stacklevel()
             warnings.warn(
                 "Execution param 'max_iterations' is deprecated; set agent.budget.max_iterations instead. "
                 "It will be removed in a future release.",
                 DeprecationWarning,
-                stacklevel=6,
+                stacklevel=stacklevel,
             )
             normalized_budget, conflicted = self._fold_iter_into_budget(budget, deprecated_iterations)
             if conflicted:
-                warnings.warn(self._BUDGET_ITER_CONFLICT_MSG, UserWarning, stacklevel=6)
+                warnings.warn(self._BUDGET_ITER_CONFLICT_MSG, UserWarning, stacklevel=stacklevel)
         else:
             normalized_budget = self._normalize_budget(budget)
 
@@ -2897,11 +3959,38 @@ class Agent(
         We warn because this mutates the session's ``executionConfig`` for
         every subsequent message in the session, not just this run.
         """
-        from .session import ExecutionConfig
+        from .session import EXECUTION_PARAMS_MAP, ExecutionConfig
 
         provided = {key: kwargs[key] for key in self._SESSION_EXECUTION_OVERRIDES if kwargs.get(key) is not None}
 
         current = ExecutionConfig.coerce(session.execution_config)
+
+        # ``execution_params`` is one field, so ``replace`` below would swap the
+        # stored dict for the run's wholesale and drop every key the run did not
+        # repeat (e.g. outputFormat / expectedOutput). Merge it key by key, the
+        # run winning, with both spellings of a key collapsed to the wire one.
+        # The deprecated ``max_iterations`` is not in the map but is accepted in
+        # both spellings (``to_api_dict`` folds it into the budget), so add it.
+        key_map = {**EXECUTION_PARAMS_MAP, "max_iterations": "maxIterations"}
+        stored_params = current.execution_params if current is not None else None
+        if isinstance(stored_params, dict) and isinstance(provided.get("execution_params"), dict):
+            provided["execution_params"] = {
+                key_map.get(k, k): v
+                for params in (stored_params, provided["execution_params"])
+                for k, v in params.items()
+            }
+
+        # A run budget goes into the session's one ``budget``, field by field. Left
+        # inside ``execution_params`` it would be a second copy: a later override
+        # that sets another cap would drop it and bring the older value back.
+        params = provided.get("execution_params")
+        if isinstance(params, dict) and params.get("budget") is not None:
+            caps = self._normalize_budget(current.budget) if current is not None and current.budget is not None else {}
+            if isinstance(stored_params, dict):
+                caps = self._merge_run_budget(caps, stored_params.get("budget"), stacklevel=1)
+            caps = self._merge_run_budget(caps, params["budget"], stacklevel=_caller_stacklevel())
+            provided["execution_params"] = {k: v for k, v in params.items() if k != "budget"}
+            provided["budget"] = self._coerce_budget(caps)
 
         # Rebuild *from the stored config*, never from an enumerated field list:
         # a hardcoded ``base`` dict omitted ``budget``, so every session run with
@@ -2959,6 +4048,83 @@ class Agent(
             return self.context.Session.get(session)
         raise TypeError(f"session must be a Session instance or a session id string, got {type(session).__name__}")
 
+    def _submit_session_message(
+        self, session: Any, kwargs: Dict[str, Any]
+    ) -> Tuple[Optional[AgentRunResult], Optional["Session"], Optional["SessionMessage"]]:
+        """Post the user message that starts a session run, without awaiting the run.
+
+        The same ``before_run`` guard as the direct path runs first (after cheap
+        argument validation): it validates dependencies, auto-saves a modified
+        draft, and refuses an onboarded agent with unsaved edits, so no session
+        message is posted for a stale configuration.
+
+        Args:
+            session: The ``Session`` or session id given by the caller.
+            kwargs: The run kwargs, without ``session``.
+
+        Returns:
+            ``(early_result, None, None)`` when ``before_run`` returned a result,
+            else ``(None, session, user_message)``. The message always has a
+            ``request_id``.
+        """
+        offending = [k for k in self._LEGACY_ONLY_RUN_KWARGS if kwargs.get(k) is not None]
+        if offending:
+            raise ValueError(
+                f"session=… runs do not support legacy run kwargs: {offending}. Drop them or run without a session."
+            )
+
+        query = kwargs.get("query")
+        attachments = kwargs.get("attachments")
+        files = kwargs.get("files")
+        # The query is optional when attachments carry the turn's input (e.g. an
+        # audio clip that is itself the prompt); otherwise a text query is required.
+        if query is None and not (attachments or files):
+            raise ValueError("A session run requires a query or attachments.")
+        if query is not None and not isinstance(query, str):
+            raise ValueError("session=… only supports string queries.")
+        query = query or ""
+
+        # Same guard as the direct (non-session) path. ``before_run`` does not
+        # read or mutate kwargs, so query/attachments/overrides stay available.
+        early_result = self.before_run(**kwargs)
+        if early_result is not None:
+            return early_result, None, None
+
+        session = self._resolve_session(session)
+        self._apply_run_overrides_to_session(session, kwargs)
+
+        # The agent's current per-tool parameter state (set by mutating
+        # ``agent.tools[i].actions[...].inputs[...]``) becomes the per-message
+        # override for this run, matching the single-shot run path.
+        message_tools = self._build_tool_overrides() or None
+
+        # The message POST is this path's submission, so ``run_retries`` re-sends
+        # it on the same 429/5xx responses ``run()`` re-submits; a transport
+        # error is never re-sent, since the message may have reached the backend.
+        timeout = _caller_timeout_seconds(kwargs)
+        start = time.time()
+
+        def post_message() -> Any:
+            # Like ``_submit_with_retries``: no attempt starts once the caller's
+            # ``timeout`` is spent, so ``run_retries`` cannot multiply it (BUG-1462).
+            if timeout is not None and time.time() - start >= timeout:
+                raise TimeoutError(f"Operation timed out after {timeout} seconds")
+            return session.add_message(
+                role="user",
+                content=query,
+                attachments=attachments,
+                files=files,
+                tools=message_tools,
+            )
+
+        user_msg = self._retry_submission(post_message, kwargs)
+        if not user_msg.request_id:
+            raise ValueError(
+                f"Backend did not return a requestId on the user message for "
+                f"session '{session.id}'; cannot poll the agent run result."
+            )
+        return None, session, user_msg
+
     def _run_with_session(self, session: Any, **kwargs: Any) -> AgentRunResult:
         """Run the agent within a session, awaiting the triggered run.
 
@@ -2977,46 +4143,13 @@ class Agent(
 
         We don't poll session messages for the assistant reply — the run result
         endpoint is fully populated for the run the user message triggered.
+
+        Steps 1 and 2 are in :meth:`_submit_session_message`, which ``run_async``
+        shares.
         """
-        self._validate_run_dependencies()
-
-        offending = [k for k in self._LEGACY_ONLY_RUN_KWARGS if kwargs.get(k) is not None]
-        if offending:
-            raise ValueError(
-                f"session=… runs do not support legacy run kwargs: {offending}. Drop them or run without a session."
-            )
-
-        query = kwargs.get("query")
-        attachments = kwargs.get("attachments")
-        files = kwargs.get("files")
-        # The query is optional when attachments carry the turn's input (e.g. an
-        # audio clip that is itself the prompt); otherwise a text query is required.
-        if query is None and not (attachments or files):
-            raise ValueError("A session run requires a query or attachments.")
-        if query is not None and not isinstance(query, str):
-            raise ValueError("session=… only supports string queries.")
-        query = query or ""
-
-        session = self._resolve_session(session)
-        self._apply_run_overrides_to_session(session, kwargs)
-
-        # The agent's current per-tool parameter state (set by mutating
-        # ``agent.tools[i].actions[...].inputs[...]``) becomes the per-message
-        # override for this run, matching the single-shot run path.
-        message_tools = self._build_tool_overrides() or None
-
-        user_msg = session.add_message(
-            role="user",
-            content=query,
-            attachments=attachments,
-            files=files,
-            tools=message_tools,
-        )
-        if not user_msg.request_id:
-            raise ValueError(
-                f"Backend did not return a requestId on the user message for "
-                f"session '{session.id}'; cannot poll the agent run result."
-            )
+        early_result, session, user_msg = self._submit_session_message(session, kwargs)
+        if early_result is not None:
+            return early_result
 
         # Same progress-display ownership as the direct path: sync_poll calls
         # self.on_poll(...) on every iteration, which forwards to the tracker.
@@ -3024,10 +4157,17 @@ class Agent(
         try:
             result = self.sync_poll(
                 user_msg.request_id,
-                timeout=kwargs.get("timeout", 300),
-                wait_time=kwargs.get("wait_time", 0.5),
+                timeout=self._default_poll_timeout(kwargs, getattr(session, "execution_config", None)),
+                wait_time=kwargs["wait_time"] if kwargs.get("wait_time") is not None else 0.5,
                 _progress_tracker=tracker,
             )
+        except TimeoutError as timeout_exc:
+            # The run keeps going server-side; hand back its id.
+            if tracker is not None:
+                tracker.stop()
+            if timeout_exc.request_id is None:
+                timeout_exc.request_id = user_msg.request_id
+            raise
         except BaseException:
             if tracker is not None:
                 tracker.stop()
@@ -3056,6 +4196,32 @@ class Agent(
 _dataclass_json_agent_from_dict = Agent.from_dict.__func__
 
 
+def _hydrate_builtin_tools(kvs: Any) -> Any:
+    """Prepare a fetched ``builtinTools`` before dataclasses-json decodes it.
+
+    A scalar is wrapped in a list: the ``List`` decoder runs ahead of ``__init__``,
+    so it would turn a ``"file"`` into ``["f", "i", "l", "e"]`` and ``__setattr__``'s
+    coercion would never see the string. Object entries are decoded leniently
+    (:func:`_hydrate_builtin_entry`): what the backend stored must not fail a read.
+    Returns a copy; the caller's dict is untouched.
+    """
+    if not isinstance(kvs, dict) or kvs.get("builtinTools") is None:
+        return kvs
+    value = kvs["builtinTools"]
+    if isinstance(value, (str, bytes, Mapping)):
+        value = [value]
+    if not isinstance(value, list):
+        return kvs
+    entries: List[Any] = []
+    seen_bash = False
+    for entry in value:
+        entries.append(_hydrate_builtin_entry(entry, after_bash=seen_bash))
+        seen_bash = seen_bash or _builtin_entry_name(entry) == "bash"
+    kvs = dict(kvs)
+    kvs["builtinTools"] = entries
+    return kvs
+
+
 def _decode_graph(value: Any) -> Optional[Graph]:
     """Decode a backend graph leniently: the backend is authoritative for what it stored."""
     return Graph.from_dict(value, strict=False) if value else None
@@ -3069,11 +4235,29 @@ def _decode_strategy(value: Any) -> Optional[StaticGraphStrategy]:
 
 
 def _agent_from_dict(cls, kvs: Any, *, infer_missing: bool = False) -> "Agent":
+    if isinstance(kvs, dict):
+        kvs = dict(kvs)
+        for attr, enum_cls in _ENUM_FIELDS.items():
+            if kvs.get(attr) is not None and not isinstance(kvs[attr], WireValue):
+                kvs[attr] = coerce_enum(kvs[attr], enum_cls, label=attr).value
     kvs = cls._fold_legacy_max_iterations(kvs)
+    if isinstance(kvs, dict) and isinstance(kvs.get("tools"), list):
+        kvs["tools"] = [Agent._tool_entry_from_backend(tool) for tool in kvs["tools"]]
     if isinstance(kvs, dict) and not kvs.get("graph") and ("strategy" in kvs or "graphVersion" in kvs):
         # A non-graph agent may still report a strategy or graphVersion; neither applies without a graph.
         kvs = {key: value for key, value in kvs.items() if key not in ("strategy", "graphVersion")}
-    return _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    kvs = _hydrate_builtin_tools(kvs)
+    speed: Dict[str, Any] = {}
+    if isinstance(kvs, dict):
+        for name, key in _SPEED_KEYS.items():
+            stored = kvs.get(key) if kvs.get(key) is not None else kvs.get(name)
+            if stored is not None:
+                speed[name] = setting_from_wire(name, stored)
+        kvs = {key: value for key, value in kvs.items() if key not in _SPEED_KEYS and key not in _SPEED_KEYS.values()}
+    agent = _dataclass_json_agent_from_dict(cls, kvs, infer_missing=infer_missing)
+    for name, value in speed.items():
+        setattr(agent, name, value)
+    return agent
 
 
 Agent.from_dict = classmethod(_agent_from_dict)
@@ -3097,6 +4281,10 @@ Agent.from_dict = classmethod(_agent_from_dict)
 # pops it (unset roles, and the BUG-1093 default-suppression case).
 _dataclass_json_agent_to_dict = Agent.to_dict
 
+#: Model-tool keys the backend stores on an agent's tool entry that a rebuilt
+#: ``Model`` cannot carry; kept so get-then-save does not reset them (BUG-1461).
+_MODEL_TOOL_STORED_FIELDS = ("supplier", "function", "version")
+
 
 def _role_ref_to_public_dict(ref: RoleModelRef) -> Union[str, Dict[str, Any]]:
     """Return a JSON-safe dump of *ref* that preserves the caller's shape.
@@ -3118,6 +4306,26 @@ def _agent_to_dict(self: Agent, encode_json: bool = False) -> Dict[str, Any]:
         ref = getattr(self, spec.attr, None)
         if ref is not None:
             result[spec.save_key] = _role_ref_to_public_dict(ref)
+    # ``budget``, ``graph``, ``graphVersion`` and ``strategy`` are excluded from
+    # the dataclass dump (they are serialized by hand on save), so the same
+    # round-trip trap applies: re-attach them under the keys ``from_dict`` reads.
+    # ``build_save_payload`` rebuilds or pops all four, and
+    # ``_get_serializable_state`` drops the budget, so neither changes.
+    budget = getattr(self, "budget", None)
+    normalized_budget = Agent._normalize_budget(budget) if budget is not None else {}
+    if normalized_budget:
+        result["budget"] = normalized_budget
+    graph = getattr(self, "graph", None)
+    if graph is not None:
+        result["graph"] = deepcopy(graph.to_dict(validate=False))
+        if self.graph_version is not None:
+            result["graphVersion"] = self.graph_version
+        if self.strategy is not None:
+            result["strategy"] = self.strategy.to_dict(validate=False)
+    for name, key in _SPEED_KEYS.items():
+        value = setting_to_wire(name, getattr(self, name, None))
+        if value is not None:
+            result[key] = value
     return result
 
 

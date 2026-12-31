@@ -1,6 +1,8 @@
 """Session module for aiXplain v2 SDK."""
 
+import json
 import os
+import sys
 import logging
 import mimetypes
 from contextlib import contextmanager
@@ -8,7 +10,7 @@ from contextvars import ContextVar
 import warnings
 from dataclasses import dataclass, field, InitVar
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING
 from typing_extensions import TypedDict
 from pathlib import Path
 
@@ -18,11 +20,14 @@ from ._expected_output import expected_output_to_wire
 from .enums import AttachmentType
 from .exceptions import APIError, ResourceError, ValidationError
 from .file import File
-from .plain_data import struct_fields
+from ..utils.url_safety import _env_flag
+from .plain_data import WireDict, WireValue, coerce_enum, struct_fields, wire_value
+from .speed_settings import RUN_WIRE_KEYS, run_params_to_wire
 
 if TYPE_CHECKING:
     from .agent import Budget, BudgetDict
 from .resource import (
+    _deprecates_per_call_api_key,
     BaseResource,
     GetResourceMixin,
     DeleteResourceMixin,
@@ -44,26 +49,139 @@ logger = logging.getLogger(__name__)
 # emitted as a standalone ``executionParams.maxIterations``.
 EXECUTION_PARAMS_MAP: Dict[str, str] = {
     "output_format": "outputFormat",
+    "context_overflow_strategy": "contextOverflowStrategy",
     "max_tokens": "maxTokens",
     "max_time": "maxTime",
     "expected_output": "expectedOutput",
+    **RUN_WIRE_KEYS,
 }
+
+
+def _infer_page_counts(page_number: int, page_size: int, count: int) -> Tuple[Optional[int], Optional[int]]:
+    """Infer ``(page_total, total)`` for a page whose envelope reports neither.
+
+    Only a short page (fewer items than ``page_size``) proves it is the last
+    one, so only then are the counts known. A full page, an oversized page or an
+    empty page past the first one says nothing about the rest: ``(None, None)``.
+    """
+    if not isinstance(page_size, int) or page_size <= 0:
+        return None, None
+    if count < page_size and (count > 0 or page_number == 0):
+        return page_number + 1, page_number * page_size + count
+    return None, None
 
 
 def _normalize_execution_params(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Translate snake_case execution param keys to camelCase for the API."""
     if not params:
         return params
-    return {EXECUTION_PARAMS_MAP.get(k, k): v for k, v in params.items()}
+    from .agent import _ENUM_FIELDS
+
+    normalized = {EXECUTION_PARAMS_MAP.get(k, k): v for k, v in params.items()}
+    for attr, enum_cls in _ENUM_FIELDS.items():
+        key = EXECUTION_PARAMS_MAP[attr]
+        if normalized.get(key) is not None and not isinstance(normalized[key], WireValue):
+            normalized[key] = coerce_enum(normalized[key], enum_cls, label=attr).value
+    return run_params_to_wire(normalized)
+
+
+_HOSTED_SCHEMES = ("http://", "https://", "s3://")
+
+#: Set to a truthy value (``1``, ``true``, ``yes``, ``on``) to reject bare-string
+#: local paths in ``attachments`` now, ahead of the planned removal (BUG-948).
+STRICT_ATTACHMENTS_ENV_VAR = "AIXPLAIN_STRICT_ATTACHMENTS"
+
+#: System trees a bare-string attachment may never point into. ``/private/etc``
+#: is where ``/etc`` resolves on macOS; ``/run/secrets`` and ``/var/run/secrets``
+#: are the Docker and Kubernetes secret mounts.
+_SENSITIVE_ROOTS = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/private/etc",
+    "/run/secrets",
+    "/var/run/secrets",
+    "/private/var/run/secrets",
+)
 
 
 def _is_hosted_url(value: str) -> bool:
     """True if ``value`` is an already-hosted location (not a local path).
 
     Used by the unified ``attachments`` parameter to decide whether a string
-    entry is a URL to attach as-is or a local file path to upload.
+    entry is a URL to attach as-is or a local file path to upload. The scheme
+    match is case-insensitive, so ``HTTPS://...`` is a URL too.
     """
-    return value.startswith(("http://", "https://", "s3://"))
+    return value.strip().lower().startswith(_HOSTED_SCHEMES)
+
+
+def _has_dot_component(parts) -> bool:
+    """True if any path component is a dotfile or dot-directory name."""
+    return any(part.startswith(".") and part not in (".", "..") for part in parts)
+
+
+def _dot_component_below_home(path: str) -> bool:
+    """True if ``path`` lies under the home directory inside a dotfile or dot-directory."""
+    for home in {os.path.expanduser("~"), os.path.realpath(os.path.expanduser("~"))}:
+        if path.startswith(home.rstrip(os.sep) + os.sep):
+            return _has_dot_component(Path(os.path.relpath(path, home)).parts)
+    return False
+
+
+def _caller_stacklevel() -> int:
+    """``stacklevel`` that points a warning at the first frame outside the ``aixplain`` package."""
+    package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
+    frame = sys._getframe(1)
+    level = 1
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(package_dir):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def _is_sensitive_local_path(value: str) -> bool:
+    """True if a bare-string path names a dotfile/dot-directory or a system tree.
+
+    Dot components are checked on the path as written (after ``~`` expansion and
+    normalisation), so ``~/.aws/credentials`` and ``./.env`` match while a project
+    that merely lives under a dot-directory does not; a symlink whose target adds a
+    dot component below the home directory is refused too, so a dot-free link
+    cannot hide ``~/.aws``. System roots are checked on both the written and the
+    resolved path, so a symlink cannot hide ``/etc``. The system-root denylist is
+    POSIX-only; on Windows only the dotfile rule applies.
+    """
+    try:
+        written = os.path.normpath(os.path.expanduser(value))
+        if _has_dot_component(Path(written).parts):
+            return True
+        absolute = os.path.abspath(written)
+        resolved = os.path.realpath(written)
+        # A dot-free symlink can still point into a dot-directory under the
+        # home directory (e.g. ``notes.txt -> ~/.aws/credentials``). Refuse when
+        # resolving adds a dot component below home that the unresolved path
+        # lacks, so a project that merely lives under ``~/.something`` still works.
+        if _dot_component_below_home(resolved) and not _dot_component_below_home(absolute):
+            return True
+        candidates = {absolute, resolved}
+    except (ValueError, OSError):
+        # e.g. an embedded NUL byte: not a usable path, so refuse it as a
+        # ResourceError rather than leak a bare ValueError to the caller.
+        return True
+    for candidate in candidates:
+        if any(candidate == root or candidate.startswith(root + os.sep) for root in _SENSITIVE_ROOTS):
+            return True
+    return False
+
+
+def _refuse_sensitive_path(value: str, where: str) -> None:
+    """Raise if an untrusted bare-string path points at a dotfile or system path (BUG-948)."""
+    if _is_sensitive_local_path(value):
+        raise ResourceError(
+            f"Refusing to upload '{value}'{where}: a plain-string attachment may not point at a "
+            "dotfile or a system path. Pass pathlib.Path(...) or {'path': ...} if this upload "
+            "is intentional."
+        )
 
 
 def _mime_to_attachment_type(mime_type: str) -> str:
@@ -163,9 +281,13 @@ def resolve_attachments(
     """Normalize the unified ``attachments`` (plus deprecated ``files``) for the API.
 
     Each entry becomes a ``{url, name, type, mimeType}`` dict. URL entries (``http(s)://``
-    / ``s3://`` strings, or dicts carrying a ``url``) pass through unchanged; local paths
-    (plain strings, or dicts carrying a ``path``) are uploaded to aiXplain storage and the
-    resulting download link is attached. A saved ``File`` is attached by a short-lived
+    / ``s3://`` strings, matched case-insensitively, or dicts carrying a ``url``) pass
+    through unchanged; local paths (``pathlib.Path`` or dicts carrying a ``path``) are
+    uploaded to aiXplain storage and the resulting download link is attached. A plain
+    non-URL string is still uploaded as a local path but is deprecated (it emits a
+    ``FutureWarning``; ``AIXPLAIN_STRICT_ATTACHMENTS=1`` rejects it), and one naming
+    a dotfile or a system path (``/etc``, ``/proc``, ``/sys``, ``/dev``, container
+    secret mounts) is refused. A saved ``File`` is attached by a short-lived
     signed url fetched on demand (:meth:`File.get_signed_url`) — file-asset responses
     never carry a stable url; an unsaved ``File`` or a folder raises, rather than
     silently re-uploading or guessing. The ``FileUploader`` is created lazily, only when
@@ -212,14 +334,41 @@ def resolve_attachments(
                 resolved.append(att)
             else:
                 raise ResourceError("attachment dict must have a 'url' or a 'path' key")
-        elif isinstance(entry, (str, Path)):
-            value = str(entry)
+        elif isinstance(entry, Path):
+            # An explicit pathlib.Path is a deliberate local-file upload.
+            resolved.append(_upload(str(entry)))
+        elif isinstance(entry, str):
+            value = entry
             if _is_hosted_url(value):
+                value = value.strip()
                 # A bare URL string: attach as-is, auto-detecting type/mimeType
                 # (and name) from the extension.
                 att: Dict[str, Any] = {"url": value, "name": os.path.basename(value.split("?", 1)[0])}
                 resolved.append(_augment_hosted_attachment(att))
             else:
+                # BUG-948: a bare string is often model- or user-authored text, so
+                # it must not silently become an arbitrary local-file read. Refuse
+                # sensitive paths outright; otherwise warn that the implicit form
+                # is deprecated (or reject it under the strict opt-in).
+                where = f" for {error_label}" if error_label else ""
+                _refuse_sensitive_path(value, where)
+                if _env_flag(STRICT_ATTACHMENTS_ENV_VAR):
+                    raise ResourceError(
+                        f"Plain-string attachment '{value}'{where} is not a URL. Pass local files as "
+                        f"pathlib.Path(...) or {{'path': ...}} ({STRICT_ATTACHMENTS_ENV_VAR} is set)."
+                    )
+                warnings.warn(
+                    "Passing a local file path as a plain string in `attachments` is deprecated and "
+                    "will be rejected in a future release; pass pathlib.Path(...) or {'path': ...} "
+                    "instead. Plain strings will be treated as URLs only.",
+                    # FutureWarning, not DeprecationWarning: the warning is raised
+                    # inside aixplain, where Python's default filters would hide a
+                    # DeprecationWarning from the end user it is meant for.
+                    FutureWarning,
+                    # Point at the user's call (Agent.run / Session.add_message),
+                    # whatever the SDK-internal call depth is.
+                    stacklevel=_caller_stacklevel(),
+                )
                 resolved.append(_upload(value))
         elif isinstance(entry, File):
             where = f" for {error_label}" if error_label else ""
@@ -263,6 +412,10 @@ def resolve_attachments(
                     f"`files` only accepts local paths{where}; pass {type(file_path).__name__} "
                     "entries through `attachments` instead."
                 )
+            if isinstance(file_path, str):
+                # ``files`` always meant local paths, but a str entry can still be
+                # untrusted text: keep the sensitive-path refusal (BUG-948).
+                _refuse_sensitive_path(file_path, f" for {error_label}" if error_label else "")
             resolved.append(_upload(str(file_path)))
 
     return resolved
@@ -360,6 +513,7 @@ class SessionMessage:
     content: str = ""
     sequence: int = 0
     request_id: Optional[str] = field(default=None, metadata=config(field_name="requestId"))
+    origin: Optional[str] = None
     reaction: Optional[str] = None
     attachments: Optional[List[SessionMessageAttachment]] = None
     created_at: str = field(default="", metadata=config(field_name="createdAt"))
@@ -423,8 +577,14 @@ class ExecutionConfig:
         criteria: Free-form evaluation criteria sent to the agent.
         evolve: Evolution config as a JSON string (kept as a string to
             match the backend contract).
-        identifier: Free-form identifier the backend can echo back on
-            messages (e.g. for client-side correlation).
+        identifier: End-user identity the session's runs act for. The agents
+            runtime treats it as the trusted caller: it scopes per-user memory,
+            is stamped as ``x-user-id`` on outbound tool and LLM calls, is
+            passed to tools that accept it, and is inherited by nested runs.
+            It is not echoed on the run/poll response or on session messages
+            (only the async webhook delivery carries it back, as
+            ``userIdentifier``). Do not use it as a run tag; correlate runs
+            with the returned ``requestId`` (``AgentRunResult.request_id``).
         run_response_generation: Whether the agent should run its final
             response-generation step.
         budget: Per-session run budget (cost / duration / iterations). Accepts a
@@ -461,6 +621,14 @@ class ExecutionConfig:
         adds to the budget object is not a caller's typo, so it must not break
         every ``Session.get()``.
         """
+        if name == "execution_params" and isinstance(value, dict) and _DECODING_WIRE_PAYLOAD.get():
+            value = dict(value)
+            for key in ("outputFormat", "contextOverflowStrategy"):
+                if key in value:
+                    value[key] = wire_value(value[key])
+            for key in RUN_WIRE_KEYS.values():
+                if isinstance(value.get(key), dict):
+                    value[key] = WireDict(value[key])
         if name == "budget":
             from .agent import Agent
 
@@ -485,7 +653,13 @@ class ExecutionConfig:
         if "expectedOutput" in normalized:
             normalized["expectedOutput"] = expected_output_to_wire(normalized["expectedOutput"])
         # Resolve the run-time budget first so the deprecated fold can defer to it.
-        budget = self.budget
+        # A budget the caller put in ``execution_params`` is merged over the session's
+        # budget field by field, the same rule as a direct run (``Agent._merge_run_budget``).
+        budget: Any = self.budget
+        run_budget = normalized.pop("budget", None)
+        if run_budget is not None:
+            base = Agent._normalize_budget(budget) if budget is not None else {}
+            budget = Agent._merge_run_budget(base, run_budget, stacklevel=2)
 
         # Deprecated run-time ``max_iterations`` exec param: fold into the budget
         # (Budget wins on conflict) and stop emitting a standalone maxIterations.
@@ -618,6 +792,13 @@ class ExecutionConfig:
                     f"Accepted fields: {', '.join(_EXECUTION_CONFIG_FIELDS)}."
                 )
             config = cls.from_dict(value)
+            # ``from_dict`` took the speed settings for backend data, which is not
+            # checked or converted. This is caller input: put it back as written.
+            params = value.get("execution_params") or value.get("executionParams")
+            if isinstance(params, dict) and config.execution_params:
+                speed = {key: params[key] for key in RUN_WIRE_KEYS.values() if key in params}
+                if speed:
+                    config.execution_params = {**config.execution_params, **speed}
             # ``from_dict`` -> ``__post_init__`` coerces the budget permissively,
             # because it also serves deserialization. This is caller input, so
             # re-run the check strictly.
@@ -761,6 +942,7 @@ class Session(
         return payload
 
     @classmethod
+    @_deprecates_per_call_api_key
     def search(
         cls,
         agent: Optional[Any] = None,
@@ -835,14 +1017,27 @@ class Session(
 
         # The backend returns a bare JSON array today; tolerate a paginated dict
         # too so a future backend change (envelope with total/pageTotal) still works.
+        # Whatever the backend does not report is inferred only when it is
+        # actually known (a short page is the last one); otherwise it is ``None``
+        # rather than a made-up ``page_total=1`` that would stop a paging loop.
         if isinstance(response, dict):
             items = response.get(cls.PAGINATE_ITEMS_KEY) or response.get("items") or []
-            total = response.get(cls.PAGINATE_TOTAL_KEY, len(items))
-            page_total = response.get(cls.PAGINATE_PAGE_TOTAL_KEY, 1)
+            inferred_page_total, inferred_total = _infer_page_counts(page_number, page_size, len(items))
+            total = response.get(cls.PAGINATE_TOTAL_KEY, inferred_total)
+            # ``pageTotal`` is the item count of this page; use ``pagesCount``
+            # or ``ceil(total / page_size)`` for the page count (BUG-1459).
+            # With neither a page count nor a total, fall back to what the page
+            # itself proves rather than a made-up count (BUG-1461).
+            pages_key = getattr(cls, "PAGINATE_PAGES_COUNT_KEY", "pagesCount")
+            if isinstance(total, int) or isinstance(response.get(pages_key), int):
+                page_total = cls._page_count(
+                    response, total if isinstance(total, int) else len(items), items, page_size
+                )
+            else:
+                page_total = inferred_page_total
         else:
             items = _parse_list_response(response, "sessions")
-            total = len(items)
-            page_total = 1
+            page_total, total = _infer_page_counts(page_number, page_size, len(items))
 
         results: List["Session"] = []
         for item in items:
@@ -853,29 +1048,151 @@ class Session(
 
         return Page(results=results, page_number=page_number, page_total=page_total, total=total)
 
-    def messages(self) -> List[SessionMessage]:
-        """Get all messages in this session.
+    def messages(
+        self,
+        page_number: Optional[int] = None,
+        page_size: Optional[int] = None,
+    ) -> List[SessionMessage]:
+        """Get the messages in this session.
+
+        With no arguments every message is fetched, exactly as before. Long-lived
+        sessions can pass ``page_number``/``page_size`` to fetch one page at a
+        time instead of the whole history in a single response.
+
+        Args:
+            page_number: Zero-indexed page to fetch. ``None`` (default) leaves
+                paging to the server, which returns all messages.
+            page_size: Messages per page. ``None`` (default) uses the server
+                default.
 
         Returns:
-            List of SessionMessage instances.
+            List of SessionMessage instances, ordered by ``sequence``.
 
         Raises:
+            ValueError: If ``page_number`` is negative or ``page_size`` is
+                smaller than 1.
             ResourceError: If the API response is not a list or
                 deserialization fails.
             APIError: If the API request fails.
         """
+        if page_number is not None and page_number < 0:
+            raise ValueError(f"page_number must be >= 0, got {page_number}")
+        if page_size is not None and page_size < 1:
+            raise ValueError(f"page_size must be >= 1, got {page_size}")
+
         self._ensure_valid_state()
         path = f"{self.RESOURCE_PATH}/{self.encoded_id}/messages"
 
+        params: Dict[str, Any] = {}
+        if page_number is not None:
+            params["pageNumber"] = page_number
+        if page_size is not None:
+            params["pageSize"] = page_size
+
         try:
-            response = self.context.client.request("get", path)
+            # No ``params`` kwarg at all when unpaginated, so the default call is
+            # byte-identical to what it was before pagination existed.
+            if params:
+                response = self.context.client.request("get", path, params=params)
+            else:
+                response = self.context.client.request("get", path)
         except APIError:
             raise
         except Exception as e:
             raise ResourceError(f"Failed to list messages for session '{self.id}': {e}")
 
-        items = _parse_list_response(response, "messages")
-        return [_deserialize(SessionMessage, item, "session message") for item in items]
+        # The backend returns a bare JSON array today; tolerate a paginated
+        # envelope too, as ``search()`` does.
+        envelope_items = None
+        if isinstance(response, dict):
+            for key in (self.PAGINATE_ITEMS_KEY, "items"):
+                if isinstance(response.get(key), list):
+                    envelope_items = response[key]
+                    break
+        items = envelope_items if envelope_items is not None else _parse_list_response(response, "messages")
+        messages = [_deserialize(SessionMessage, item, "session message") for item in items]
+        # The sort is stable, so messages sharing a sequence keep the backend order;
+        # a message without a sequence (``null`` from the backend) sorts last.
+        return sorted(
+            messages,
+            key=lambda message: (message.sequence is None, message.sequence if message.sequence is not None else 0),
+        )
+
+    def background_events(self, after_sequence: int = 0) -> Iterator[SessionMessage]:
+        """Stream assistant messages delivered after background work completes.
+
+        The stream replays committed background replies newer than
+        ``after_sequence`` and then stays open for new replies. Save the
+        ``sequence`` of each yielded message to resume without duplicates. If
+        the transport fails, reconnect with the last handled sequence.
+
+        Args:
+            after_sequence: Resume after this message sequence. Use ``0`` to
+                receive all retained background replies.
+
+        Yields:
+            SessionMessage: A committed assistant message with
+                ``origin == "background_wake"``.
+
+        Raises:
+            ValueError: If ``after_sequence`` is negative.
+            APIError: If the stream request fails.
+            ResourceError: If an event cannot be decoded as a session message.
+        """
+        if not isinstance(after_sequence, int) or isinstance(after_sequence, bool) or after_sequence < 0:
+            raise ValueError(f"after_sequence must be >= 0, got {after_sequence}")
+        self._ensure_valid_state()
+        path = f"{self.RESOURCE_PATH}/{self.encoded_id}/messages/background-events"
+
+        def events() -> Iterator[SessionMessage]:
+            response = self.context.client.request_stream("GET", path, params={"afterSequence": after_sequence})
+            data_lines: List[str] = []
+            event_type = "message"
+
+            def decode_event() -> Optional[SessionMessage]:
+                nonlocal event_type
+                try:
+                    payload = json.loads("\n".join(data_lines))
+                    if event_type == "error":
+                        raise ResourceError(f"Background event error for session '{self.id}': {payload}")
+                    if not isinstance(payload, dict) or not {"id", "sequence"}.issubset(payload):
+                        return None
+                    return _deserialize(SessionMessage, payload, "background session message")
+                except ResourceError:
+                    raise
+                except (TypeError, ValueError) as exc:
+                    raise ResourceError(f"Invalid background event for session '{self.id}': {exc}") from exc
+                finally:
+                    event_type = "message"
+
+            try:
+                for raw_line in response.iter_lines(decode_unicode=False):
+                    line = (
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, bytes)
+                        else str(raw_line or "")
+                    )
+                    if not line:
+                        if data_lines:
+                            message = decode_event()
+                            if message is not None:
+                                yield message
+                            data_lines.clear()
+                        event_type = "message"
+                        continue
+                    if line.startswith("event:"):
+                        event_type = line[6:].strip()
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    message = decode_event()
+                    if message is not None:
+                        yield message
+            finally:
+                response.close()
+
+        return events()
 
     def add_message(
         self,
@@ -897,8 +1214,11 @@ class Session(
 
                 * a hosted-URL dict ``{"url", "type"?, "name"?, "mimeType"?}`` — used as-is;
                 * a local-path dict ``{"path": "/...", "type"?, ...}`` — uploaded;
-                * a string URL (``http(s)://`` / ``s3://``) — attached as-is;
-                * a string local path — uploaded to aiXplain storage.
+                * a string URL (``http(s)://`` / ``s3://``, any case) — attached as-is;
+                * a ``pathlib.Path`` — uploaded to aiXplain storage;
+                * a plain-string local path — deprecated: still uploaded with a
+                  ``FutureWarning``, but refused for dotfiles and system
+                  paths, and rejected outright under ``AIXPLAIN_STRICT_ATTACHMENTS=1``.
 
             files: Deprecated. Local file paths to upload and attach — pass these
                 through ``attachments`` instead.

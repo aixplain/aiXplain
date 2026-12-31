@@ -1,11 +1,12 @@
 # aixplain plugin
 
-One Claude Code plugin for two connected jobs:
+One Claude Code plugin for three connected jobs:
 
 - **Discover:** search the live aixplain marketplace through the bundled Marketplace Search MCP, inspect real schemas, and generate runnable SDK, REST, or MCP code.
+- **Choose:** pick the right model for a project with the model-selection skill: hard limits first, a shortlist from the live catalog, then a side-by-side test on your own examples.
 - **Build:** build, run, and deploy agents, models, knowledge bases, tools, and inspectors with the bundled aixplain-builder skill.
 
-Install it once, then use either skill as the task requires:
+Install it once, then use any of the skills as the task requires:
 
 ```text
 /plugin marketplace add aixplain/aiXplain
@@ -17,7 +18,7 @@ Install it once, then use either skill as the task requires:
 
 Driven by the first-party Marketplace Search tool (`6960f934f316da19e5f22494`). A hosted equivalent —
 the **Marketplace Concierge** agent — is published on the marketplace at
-`aixplain/marketplace-concierge/aixplain` for anyone who would rather ask in Studio than in an editor.
+`aixplain/marketplace-concierge/aixplain` for anyone who would rather ask an agent than use an editor.
 Neither depends on the other.
 
 ## Sharing this with someone
@@ -77,7 +78,14 @@ JSON form — see the MCP config block inside the skill.
 export AIXPLAIN_API_KEY=your_aixplain_api_key
 ```
 
-Get a key from https://studio.aixplain.com under account settings, then add this plugin. The bundled
+In the Claude desktop app, which may not read keys exported in a terminal profile, add the key to
+`~/.claude/settings.json` instead and restart the app. This stores the key in plain text.
+
+```json
+{"env": {"AIXPLAIN_API_KEY": "your_aixplain_api_key"}}
+```
+
+Get a key from [Settings → API keys](https://app.aixplain.com/team/settings?tab=api-keys), then add this plugin. The bundled
 `.mcp.json` wires up the marketplace search MCP server with that key — no config editing.
 
 The server is PROD, so you are searching the live catalog.
@@ -99,22 +107,23 @@ type up front.
 
 ## What works today
 
-Verified against PROD on 2026-08-18:
+Verified against PROD on 2026-12-31:
 
 | | |
 |---|---|
 | Search across agents, models, tools, integrations in one call | yes |
-| Filter by category, developer, supplier, host, function, type | yes |
+| Filter by category, developer, supplier, host, function, type, data retention | yes |
 | Read pricing, host, supplier, status | yes |
 | Read an asset's real input schema | yes |
 | Emit SDK / REST / MCP / agent-attach code from that schema | yes |
 | Run and test an asset via generated SDK code | yes |
-| Sort results (cheapest, newest) | no — no sort parameter; sort locally after paging |
-| Run an asset via the MCP `run_*` actions | no — broken, use generated code instead |
+| Sort results (cheapest, newest) | yes — `sort: price_asc / price_desc / newest` |
+| Run a model or tool via the MCP `run` action | yes — spends credits |
+| Run an agent or integration via the MCP `run` action | not tested, use generated code instead |
 
 ## Beyond search
 
-The skill reads each asset's real input schema (`list_inputs_*`) before writing a snippet, so the code
+The skill reads each asset's real input schema (`list_asset_inputs`) before writing a snippet, so the code
 it emits uses the asset's actual parameter names rather than placeholders. From a single hit it can
 produce:
 
@@ -130,6 +139,7 @@ plugins/aixplain/
   .claude-plugin/plugin.json    manifest
   .mcp.json                     Marketplace Search MCP, ${AIXPLAIN_API_KEY}
   skills/marketplace-search/    marketplace discovery and runnable-code guidance
+  skills/model-selection/       choose a model: live shortlist, tiers, test on your examples
   skills/aixplain-builder/      build, run, and deploy anything the SDK supports
 ```
 
@@ -143,6 +153,18 @@ The skill is usable on its own: copy `skills/marketplace-search/SKILL.md` to
   `output_price`). The skill reports whichever applies.
 - The search MCP tool ID (`6960f934f316da19e5f22494`) is stable across environments.
 
+
+## model-selection
+
+Ask "which model should I use for X?" and the `model-selection` skill answers from the live catalog,
+never from memory. It applies your hard limits first (zero data retention, input type, context,
+budget, speed), shortlists 2–3 models with a tier (`frontier`, `balanced`, `fast`) and a cost
+estimate, then offers to run the shortlist on your own examples so you can compare output, time and
+credits side by side.
+
+It stays current on its own: a weekly workflow (`.github/workflows/model-selection-refresh.yaml`)
+snapshots every LLM on the marketplace and opens a PR listing new models to tier, removed ones, and
+price or ZDR changes. A reviewer updates `skills/model-selection/references/tiers.json` in that PR.
 
 ## aixplain-builder
 

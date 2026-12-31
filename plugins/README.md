@@ -12,7 +12,7 @@ to do something, a plugin also hands it the tools.
 
 | Plugin | Description |
 |--------|-------------|
-| [aixplain](./aixplain) | Search the aixplain marketplace through a bundled MCP, inspect real asset schemas, and build, verify, debug, update, or export production aixplain agents with SDK v2. |
+| [aixplain](./aixplain) | Search the aixplain marketplace through a bundled MCP, inspect real asset schemas, choose the right model for a project, and build, verify, debug, update, or export production aixplain agents with SDK v2. |
 
 ---
 
@@ -28,7 +28,7 @@ Then install the unified `aixplain` plugin. It expects an aixplain API key:
 export AIXPLAIN_API_KEY=your_api_key
 ```
 
-Create a key at [studio.aixplain.com](https://studio.aixplain.com) under Settings → API Keys.
+Create a key at [Settings → API keys](https://app.aixplain.com/team/settings?tab=api-keys).
 
 ---
 

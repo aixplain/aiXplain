@@ -1,0 +1,61 @@
+{
+  "contract": "Live agent progress with nested function metadata and no data steps.",
+  "endpoint": {
+    "method": "GET",
+    "host": "backend",
+    "path": "/sdk/agents/{request_id}/result"
+  },
+  "request": {},
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json": {
+      "completed": false,
+      "status": "IN_PROGRESS",
+      "data": {},
+      "progress": {
+        "stage": "reasoning",
+        "message": "Thinking",
+        "currentStep": 1,
+        "totalSteps": 3,
+        "steps": [
+          {
+            "unit": {
+              "type": "llm",
+              "function": "Custom.V2/QA",
+              "function_type": null
+            }
+          },
+          {
+            "unit": {
+              "name": "delegate_task"
+            },
+            "steps": [
+              {
+                "step_id": "call_1",
+                "status": "executing",
+                "unit": {
+                  "id": "opaque",
+                  "type": "tool",
+                  "function": "text-to-image-generation",
+                  "function_type": "ai"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "provenance": {
+    "source": "reconstructed",
+    "recorded_at": null,
+    "backend": null,
+    "derived_from": [
+      "platform-backend PR #2605 src/agent/controllers/sdk/agent.progress.spec.ts and AgentProgressMetadataDto"
+    ],
+    "note": "Reconstructed from server and client code; replace with a live recording."
+  }
+}

@@ -8,13 +8,21 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Union, Any
+from typing import BinaryIO, Dict, List, Optional, Union, Any
 from urllib.parse import urljoin
 import requests
 
-from aixplain.utils.url_safety import validate_upload_url
+from aixplain.utils.url_safety import validate_config_url, validate_upload_url
 
 from .exceptions import FileUploadError
+
+# Retryable methods for the upload session. A presigned S3 ``PUT`` is idempotent
+# (same key, same bytes), so a transport-level retry on 429/5xx or a read error is
+# safe -- and it is the largest, slowest request the SDK makes, so it is the one
+# most worth retrying (BUG-949). ``POST`` stays excluded for the same reason as
+# ``client.RETRY_ALLOWED_METHODS`` (BUG-1090): the presigned-URL request on this
+# session must never be silently re-sent.
+UPLOAD_RETRY_ALLOWED_METHODS = frozenset({"GET", "PUT"})
 
 
 class FileValidator:
@@ -127,7 +135,7 @@ class RequestManager:
                 if cls._session is None:
                     from .client import create_retry_session
 
-                    cls._session = create_retry_session()
+                    cls._session = create_retry_session(allowed_methods=UPLOAD_RETRY_ALLOWED_METHODS)
         return cls._session
 
     @classmethod
@@ -137,10 +145,12 @@ class RequestManager:
         A default ``(connect, read)`` timeout is applied when the caller doesn't
         pass one: without it ``requests`` waits forever, so a peer that accepts
         the connection and then goes silent pins the calling thread with no upper
-        bound. The read timeout bounds the gap between bytes, not the total
-        transfer, so large uploads are unaffected. Override per call with
+        bound. The read timeout only starts once the request body has been sent;
+        while it is being sent the socket is held to the *connect* timeout, so
+        an upload passes its own ``timeout=upload_timeout()`` (see
+        :func:`aixplain.v2.client.upload_timeout`). Override per call with
         ``timeout=`` or globally via ``AIXPLAIN_HTTP_CONNECT_TIMEOUT`` /
-        ``AIXPLAIN_HTTP_READ_TIMEOUT``.
+        ``AIXPLAIN_HTTP_READ_TIMEOUT`` / ``AIXPLAIN_HTTP_UPLOAD_TIMEOUT``.
         """
         from .client import default_timeout
 
@@ -193,6 +203,52 @@ class PresignedUrlManager:
             raise FileUploadError(f"File Upload Error: Failed to get pre-signed URL: {e}")
 
 
+# Cap on each S3 error field quoted in an upload failure message.
+_S3_ERROR_FIELD_MAX = 200
+
+
+def _s3_failure_detail(response: requests.Response) -> str:
+    """Return ``HTTP <status>`` plus S3's ``<Code>`` and ``<Message>``, when the body has them.
+
+    The body is searched, not parsed: an HTML error page, an empty body or
+    undecodable bytes must still yield the status rather than a second error.
+    """
+    detail = f"HTTP {response.status_code}"
+    try:
+        content = response.content
+    except Exception:
+        return detail
+    if not isinstance(content, (bytes, bytearray)):
+        return detail
+    text = bytes(content).decode("utf-8", errors="replace")
+    fields = []
+    for tag in ("Code", "Message"):
+        match = re.search(rf"<{tag}>([^<]*)</{tag}>", text)
+        value = match.group(1).strip() if match else ""
+        if value:
+            if len(value) > _S3_ERROR_FIELD_MAX:
+                value = value[:_S3_ERROR_FIELD_MAX] + "..."
+            fields.append(value)
+    return f"{detail}, {': '.join(fields)}" if fields else detail
+
+
+def upload_body(handle: BinaryIO) -> Union[BinaryIO, bytes]:
+    """Return what to send as the body of a presigned upload PUT for *handle*.
+
+    The open handle itself, so the file is streamed, except for an empty file:
+    ``requests`` cannot take a length from an empty handle and falls back to
+    ``Transfer-Encoding: chunked``, which a presigned S3 PUT rejects. An empty
+    ``bytes`` body is sent with ``Content-Length: 0`` instead.
+
+    Args:
+        handle: The file, opened in binary mode and positioned at its start.
+
+    Returns:
+        *handle*, or ``b""`` when the file is empty.
+    """
+    return handle if os.fstat(handle.fileno()).st_size else b""
+
+
 class S3Uploader:
     """Handles S3 file uploads using pre-signed URLs."""
 
@@ -211,52 +267,111 @@ class S3Uploader:
         # reported success.
         validate_upload_url(presigned_url)
 
+        from .client import upload_timeout
+
         headers = {"Content-Type": content_type}
 
         try:
+            # Stream the open handle rather than one ``bytes`` body, and send it
+            # with the upload timeout: a single ``bytes`` body went out in one
+            # ``sendall`` bounded by the 10-second connect timeout, so any file
+            # that took longer than that to transfer failed. Streaming also keeps
+            # memory flat regardless of file size, and urllib3 rewinds the file
+            # before each retry of the PUT (BUG-949). ``requests`` still sets
+            # ``Content-Length`` from the file size, which S3 requires; an empty
+            # file is sent as ``b""`` for the same reason (``upload_body``).
             with open(file_path, "rb") as f:
-                file_data = f.read()
-
-            # A presigned S3 PUT never legitimately redirects; following a 307
-            # would re-send the bytes to a host ``validate_upload_url`` never
-            # saw (BUG-939).
-            response = RequestManager.request_with_retry(
-                "put", presigned_url, headers=headers, data=file_data, allow_redirects=False
-            )
-
-            if response.status_code != 200:
-                raise FileUploadError("File Uploading Error: Failure on Uploading to S3.")
-
+                # A presigned S3 PUT never legitimately redirects; following a
+                # 307 would re-send the bytes to a host ``validate_upload_url``
+                # never saw (BUG-939).
+                response = RequestManager.request_with_retry(
+                    "put",
+                    presigned_url,
+                    headers=headers,
+                    data=upload_body(f),
+                    allow_redirects=False,
+                    timeout=upload_timeout(),
+                )
         except Exception as e:
-            raise FileUploadError(f"File Uploading Error: {e}")
+            raise FileUploadError(f"File Uploading Error: {e}") from e
+
+        # Outside the ``try``: wrapping this one again would double the prefix
+        # and drop the status and S3 error code (BUG-2556).
+        if response.status_code != 200:
+            raise FileUploadError(f"File Uploading Error: Failure on Uploading to S3 ({_s3_failure_detail(response)}).")
 
     @classmethod
     def construct_s3_url(cls, presigned_url: str, path: str) -> str:
-        """Construct S3 URL from pre-signed URL and path."""
-        # Extract bucket name from presigned URL
-        bucket_match = re.findall(r"https://(.*?).s3.amazonaws.com", presigned_url)
-        if bucket_match:
-            bucket_name = bucket_match[0]
-            return f"s3://{bucket_name}/{path}"
-        else:
-            # Fallback: use the path directly
-            return f"s3://aixplain-uploads/{path}"
+        """Construct an ``s3://`` URL from a pre-signed upload URL and object key.
+
+        Handles both S3 addressing styles (and regional hosts):
+
+        * virtual-hosted-style: ``https://<bucket>.s3[.<region>].amazonaws.com/<key>``
+        * path-style:           ``https://s3[.<region>].amazonaws.com/<bucket>/<key>``
+
+        The previous implementation only recognised virtual-hosted-style URLs and
+        silently fell back to a hardcoded ``aixplain-uploads`` bucket for anything
+        else (e.g. the path-style URLs returned by some backends), producing links
+        that point at the wrong bucket.
+        """
+        base = presigned_url.split("?", 1)[0]
+
+        # virtual-hosted-style: bucket is everything before the last ".s3" (bucket names may contain dots)
+        vh = re.match(r"https?://([^/]+)\.s3[^/]*\.amazonaws\.com", base)
+        if vh:
+            return f"s3://{vh.group(1)}/{path}"
+
+        # path-style: bucket is the first path segment after the host
+        ps = re.match(r"https?://s3[^/]*\.amazonaws\.com/([^/?]+)", base)
+        if ps:
+            return f"s3://{ps.group(1)}/{path}"
+
+        # Fallback: use the path directly
+        return f"s3://aixplain-uploads/{path}"
 
 
 class ConfigManager:
     """Handles configuration and environment variables."""
 
+    DEFAULT_BACKEND_URL = "https://platform-api.aixplain.com"
+
     @classmethod
     def get_backend_url(cls, custom_url: Optional[str] = None) -> str:
-        """Get backend URL from custom value or environment."""
-        return custom_url or os.getenv("BACKEND_URL", "https://platform-api.aixplain.com")
+        """Resolve the backend URL and apply the config-URL policy.
+
+        The upload helpers send ``Authorization: token <key>`` to this URL, so
+        it gets the same check ``Aixplain()`` applies to ``BACKEND_URL``
+        (BUG-1451): https only unless ``AIXPLAIN_ALLOW_INSECURE_URLS=1``, no
+        userinfo, and a one-time WARNING for a non-aiXplain host.
+
+        Args:
+            custom_url: Explicit backend URL; falls back to ``BACKEND_URL`` and
+                then to the public aiXplain platform.
+
+        Returns:
+            str: The validated backend URL.
+
+        Raises:
+            UnsafeURLError: If the resolved URL fails the policy.
+        """
+        url = custom_url or os.getenv("BACKEND_URL") or cls.DEFAULT_BACKEND_URL
+        return validate_config_url(url, "BACKEND_URL")
 
     @classmethod
     def get_api_key(cls, custom_key: Optional[str] = None, required: bool = True) -> str:
-        """Get API key from custom value or environment."""
-        api_key = custom_key or os.getenv("TEAM_API_KEY", "")
+        """Get API key from custom value or environment.
+
+        Resolution order matches ``Aixplain()``: explicit key, then
+        ``TEAM_API_KEY``, then ``AIXPLAIN_API_KEY``. ``Aixplain(api_key=...)``
+        does not export its key to the environment, so callers holding a client
+        should pass ``api_key=aix.api_key`` explicitly.
+        """
+        api_key = custom_key or os.getenv("TEAM_API_KEY") or os.getenv("AIXPLAIN_API_KEY") or ""
         if not api_key and required:
-            raise FileUploadError("File Upload Error: API key is required for file uploads.")
+            raise FileUploadError(
+                "File Upload Error: API key is required for file uploads. "
+                "Pass api_key=... (e.g. aix.api_key) or set TEAM_API_KEY."
+            )
         return api_key
 
 
@@ -269,7 +384,14 @@ class FileUploader:
         api_key: Optional[str] = None,
         require_api_key: bool = True,
     ):
-        """Initialize file uploader with configuration."""
+        """Initialize file uploader with configuration.
+
+        Raises:
+            UnsafeURLError: If the resolved backend URL fails the config-URL
+                policy (for example plain ``http://`` without
+                ``AIXPLAIN_ALLOW_INSECURE_URLS=1``). Raised here, before any
+                request carries the API key.
+        """
         self.backend_url = ConfigManager.get_backend_url(backend_url)
         self.api_key = ConfigManager.get_api_key(api_key, required=require_api_key)
 
@@ -315,7 +437,7 @@ class FileUploader:
             url = PresignedUrlManager.get_perm_upload_url(self.backend_url)
             if tags is None:
                 tags = []
-            payload = PresignedUrlManager.build_perm_payload(content_type, file_path, tags, license)
+            payload = PresignedUrlManager.build_perm_payload(content_type, os.path.basename(file_path), tags, license)
 
         response_data = PresignedUrlManager.request_presigned_url(url, payload, self.api_key)
 
@@ -356,6 +478,10 @@ def upload_file(
 
     Returns:
         S3 path (s3://bucket/key) or download URL
+
+    Raises:
+        UnsafeURLError: If the backend URL (``backend_url`` or ``BACKEND_URL``)
+            fails the config-URL policy; raised before any request is sent.
     """
     uploader = FileUploader(backend_url=backend_url, api_key=api_key)
     return uploader.upload(
