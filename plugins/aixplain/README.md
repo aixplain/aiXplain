@@ -47,7 +47,9 @@ packaging is Claude Code specific. See [Other clients](#other-clients) below.
 ```
 
 then install `aixplain`. This also installs the `marketplace-search` skill and wires up the
-MCP server in one step.
+MCP server in one step. Claude Code asks for your aixplain API key and keeps it in its credential store.
+If `AIXPLAIN_API_KEY` is already set in your environment, leave the prompt as it is. The builder skill runs
+the Python SDK, which always reads that variable.
 
 ## Other clients
 
@@ -59,7 +61,7 @@ static auth header the reliable path is the `mcp-remote` stdio bridge:
 ```toml
 [mcp_servers.aixplain-marketplace-search]
 command = "npx"
-args = ["-y", "mcp-remote", "https://models-mcp.aixplain.com/mcp/6960f934f316da19e5f22494", "--header", "Authorization:${AUTH_HEADER}"]
+args = ["-y", "mcp-remote@0.21.1", "https://models-mcp.aixplain.com/mcp/6960f934f316da19e5f22494", "--header", "Authorization:${AUTH_HEADER}"]
 
 [mcp_servers.aixplain-marketplace-search.env]
 AUTH_HEADER = "Bearer YOUR_API_KEY"
@@ -129,7 +131,7 @@ produce:
 ```
 plugins/aixplain/
   .claude-plugin/plugin.json    manifest
-  .mcp.json                     Marketplace Search MCP, ${AIXPLAIN_API_KEY}
+  .mcp.json                     Marketplace Search MCP, uses the key from the install prompt
   skills/marketplace-search/    marketplace discovery and runnable-code guidance
   skills/model-selection/       choose a model: live shortlist, tiers, test on your examples
   skills/aixplain-builder/      build, run, and deploy anything the SDK supports
@@ -163,3 +165,15 @@ price or ZDR changes. A reviewer updates `skills/model-selection/references/tier
 Use the bundled `aixplain-builder` skill to build, run, and deploy anything the SDK supports: agents and subagents, direct model calls, knowledge bases, tools and integrations, inspectors, memory, and the REST API. It uses the same `AIXPLAIN_API_KEY` and can use Marketplace Search to discover an asset before attaching it to an agent.
 
 The skill plans first and asks before anything that spends credits, scopes each tool to the actions it needs, and runs the result before reporting success.
+
+## Release branch (maintainers)
+
+Edit the skills in `skills/`. This folder only links to them, and Anthropic's plugin directory refuses links, so
+`.github/workflows/plugin-release.yaml` publishes a copy with real files to the `plugin-release` branch each time
+the plugin changes on `main`. Never edit that branch by hand.
+
+## Privacy
+
+Searches, and the inputs of any asset you run, are sent to aixplain and processed by the provider of that asset.
+See the [aixplain privacy policy](https://www.aixplain.com/privacy-policy). For help, visit the
+[support center](https://www.aixplain.com/support).
