@@ -28,7 +28,7 @@ Then install the unified `aixplain` plugin. It expects an aixplain API key:
 export AIXPLAIN_API_KEY=your_api_key
 ```
 
-Create a key at [studio.aixplain.com](https://studio.aixplain.com) under Settings → API Keys.
+Create a key at [Settings → API keys](https://app.aixplain.com/team/settings?tab=api-keys).
 
 ---
 
