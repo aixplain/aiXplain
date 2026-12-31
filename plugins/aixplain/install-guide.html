@@ -164,9 +164,10 @@
           <div class="number">2</div>
           <div>
             <h3>Set your aixplain API key</h3>
-            <p>Create a key in <a href="https://studio.aixplain.com" target="_blank" rel="noreferrer">aixplain Studio</a> under <strong>Settings → API Keys</strong>, then export it in the terminal that starts Claude Code.</p>
+            <p>Create a key in <a href="https://app.aixplain.com/team/settings?tab=api-keys" target="_blank" rel="noreferrer">Settings → API keys</a>, then export it in the terminal that starts Claude Code.</p>
             <div class="command"><code><span class="prompt">$ </span>export AIXPLAIN_API_KEY="your_api_key"</code><button class="copy" type="button" data-copy="export AIXPLAIN_API_KEY=&quot;your_api_key&quot;">Copy</button></div>
-            <div class="hint"><b>Safe by default</b><span>Keep this value private. The plugin reads the environment variable; it never needs a key written into a config file.</span></div>
+            <div class="hint"><b>Safe by default</b><span>Keep this value private. The plugin reads the environment variable.</span></div>
+            <div class="hint"><b>Desktop app</b><span>In the Claude desktop app, add <code>{"env": {"AIXPLAIN_API_KEY": "your_api_key"}}</code> to <code>~/.claude/settings.json</code> instead, then restart the app. This stores the key in plain text.</span></div>
           </div>
         </article>
 
@@ -214,7 +215,7 @@
       </div>
       <details>
         <summary>What if a command does not work?</summary>
-        <div>Confirm that you are running the <code>/plugin</code> commands inside Claude Code, that the marketplace was added before installation, and that Claude Code was started in a shell where <code>AIXPLAIN_API_KEY</code> is set. For a standalone install, copy the entire skill folder so its references remain available.</div>
+        <div>Confirm that you are running the <code>/plugin</code> commands inside Claude Code, that the marketplace was added before installation, and that <code>AIXPLAIN_API_KEY</code> is set, either in the shell that started Claude Code or, for the desktop app, in <code>~/.claude/settings.json</code>. Restart after changing it. For a standalone install, copy the entire skill folder so its references remain available.</div>
       </details>
     </section>
   </main>

@@ -18,7 +18,7 @@ Install it once, then use any of the skills as the task requires:
 
 Driven by the first-party Marketplace Search tool (`6960f934f316da19e5f22494`). A hosted equivalent —
 the **Marketplace Concierge** agent — is published on the marketplace at
-`aixplain/marketplace-concierge/aixplain` for anyone who would rather ask in Studio than in an editor.
+`aixplain/marketplace-concierge/aixplain` for anyone who would rather ask an agent than use an editor.
 Neither depends on the other.
 
 ## Sharing this with someone
@@ -78,7 +78,14 @@ JSON form — see the MCP config block inside the skill.
 export AIXPLAIN_API_KEY=your_aixplain_api_key
 ```
 
-Get a key from https://studio.aixplain.com under account settings, then add this plugin. The bundled
+In the Claude desktop app, which may not read keys exported in a terminal profile, add the key to
+`~/.claude/settings.json` instead and restart the app. This stores the key in plain text.
+
+```json
+{"env": {"AIXPLAIN_API_KEY": "your_aixplain_api_key"}}
+```
+
+Get a key from [Settings → API keys](https://app.aixplain.com/team/settings?tab=api-keys), then add this plugin. The bundled
 `.mcp.json` wires up the marketplace search MCP server with that key — no config editing.
 
 The server is PROD, so you are searching the live catalog.
@@ -100,22 +107,23 @@ type up front.
 
 ## What works today
 
-Verified against PROD on 2026-08-18:
+Verified against PROD on 2026-12-31:
 
 | | |
 |---|---|
 | Search across agents, models, tools, integrations in one call | yes |
-| Filter by category, developer, supplier, host, function, type | yes |
+| Filter by category, developer, supplier, host, function, type, data retention | yes |
 | Read pricing, host, supplier, status | yes |
 | Read an asset's real input schema | yes |
 | Emit SDK / REST / MCP / agent-attach code from that schema | yes |
 | Run and test an asset via generated SDK code | yes |
-| Sort results (cheapest, newest) | yes — `sort: price_asc / price_desc / newest` (checked 2026-10-26) |
-| Run an asset via the MCP `run_*` actions | no — broken, use generated code instead |
+| Sort results (cheapest, newest) | yes — `sort: price_asc / price_desc / newest` |
+| Run a model or tool via the MCP `run` action | yes — spends credits |
+| Run an agent or integration via the MCP `run` action | not tested, use generated code instead |
 
 ## Beyond search
 
-The skill reads each asset's real input schema (`list_inputs_*`) before writing a snippet, so the code
+The skill reads each asset's real input schema (`list_asset_inputs`) before writing a snippet, so the code
 it emits uses the asset's actual parameter names rather than placeholders. From a single hit it can
 produce:
 
