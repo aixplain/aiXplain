@@ -216,7 +216,7 @@ stdio bridge — Claude Desktop and older clients without native remote MCP:
 ```json
 {"mcpServers": {"<key>": {
   "command": "npx",
-  "args": ["-y", "mcp-remote", "https://models-mcp.aixplain.com/mcp/<id>", "--header", "Authorization:${AUTH_HEADER}"],
+  "args": ["-y", "mcp-remote@0.21.1", "https://models-mcp.aixplain.com/mcp/<id>", "--header", "Authorization:${AUTH_HEADER}"],
   "env": {"AUTH_HEADER": "Bearer YOUR_API_KEY", "PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
 }}}
 ```

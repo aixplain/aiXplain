@@ -1,0 +1,49 @@
+name: Publish plugin release branch
+
+# Anthropic's plugin directory refuses symlinks, and plugins/aixplain links to skills/.
+# This keeps `plugin-release` as a copy of the plugin on main with real files.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/aixplain/**'
+      - 'skills/**'
+      - 'LICENSE'
+      - '.github/tools/build_plugin_release.py'
+      - '.github/workflows/plugin-release.yaml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      - name: Build and push
+        run: |
+          python3 .github/tools/build_plugin_release.py "$RUNNER_TEMP/release"
+
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
+          git --work-tree="$RUNNER_TEMP/release" add --all .
+          tree="$(git write-tree)"
+
+          parent=""
+          if git fetch --depth 1 origin plugin-release; then
+            parent="$(git rev-parse FETCH_HEAD)"
+            if [ "$tree" = "$(git rev-parse "$parent^{tree}")" ]; then
+              echo "The plugin did not change."
+              exit 0
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          commit="$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "Release plugin from $GITHUB_SHA")"
+          git push origin "$commit:refs/heads/plugin-release"
